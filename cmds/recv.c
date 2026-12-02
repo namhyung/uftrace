@@ -380,6 +380,30 @@ static void write_client_file(struct client_data *c, char *filename, int nr, ...
 	close(fd);
 }
 
+/*
+ * A path component that arrives over the network must not escape the
+ * directory the receiver is writing into. Reject an absolute path, an empty
+ * path and any ".." component. The empty case matters because the caller
+ * joins with "%s/%s": an empty directory name makes the result absolute.
+ */
+static bool unsafe_recv_path(const char *path)
+{
+	const char *p = path;
+
+	if (*p == '/' || *p == '\0')
+		return true;
+
+	while (p != NULL) {
+		if (!strncmp(p, "../", 3) || !strcmp(p, ".."))
+			return true;
+
+		p = strchr(p, '/');
+		if (p != NULL)
+			p++;
+	}
+	return false;
+}
+
 static void recv_trace_dir_name(int sock, int len)
 {
 	char dirname[PATH_MAX];
@@ -391,6 +415,9 @@ static void recv_trace_dir_name(int sock, int len)
 	if (read_all(sock, dirname, len) < 0)
 		pr_err("recv header failed");
 	dirname[len] = '\0';
+
+	if (unsafe_recv_path(dirname))
+		pr_err_ns("unsafe directory name received\n");
 
 	client = xmalloc(sizeof(*client));
 
@@ -514,6 +541,9 @@ static void recv_trace_metadata(int sock, int len)
 	if (read_all(sock, filename, namelen) < 0)
 		pr_err("recv file name failed");
 	filename[namelen] = '\0';
+
+	if (unsafe_recv_path(filename))
+		pr_err_ns("unsafe metadata file name received\n");
 
 	len -= sizeof(namelen) + namelen;
 	filedata = xmalloc(len);
