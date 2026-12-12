@@ -1032,6 +1032,7 @@ enum filter_result mcount_entry_filter_check(struct mcount_thread_data *mtdp, un
 		struct uftrace_arg_spec spec = {
 			.idx = tr->cond.idx,
 			.fmt = ARG_FMT_AUTO,
+			.size = tr->cond.size,
 			.type = ARG_TYPE_INDEX,
 		};
 
