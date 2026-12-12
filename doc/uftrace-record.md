@@ -311,9 +311,12 @@ with the `-N` option.
        8.631 us [ 1234] | } /* main */
 
 You can set a condition for these filters using the value of argument.
-Currently it assumes the argument has an integer value and does the comparison
-for integers.  The "@if:" suffix should be added after the function name with
-the comparison expressions.
+By default it assumes the argument has an integer value, or you can specify
+the argument type suffix (such as `/i32`, `/u`, `/x`, `/s`, or `/S`).  The
+`@if:` suffix should be added after the function name with the comparison
+expressions (supporting `==`, `!=`, `>`, `>=`, `<`, `<=`, `&` for integers and
+`==`, `!=` with simple, regex, or glob patterns according to `--match` for
+strings; double quotes around string patterns are optional).
 
     $ uftrace record -F main@if:arg1==1  ./abc
     $ uftrace replay
@@ -464,7 +467,7 @@ The BNF for trigger specification is as follows:
     <time_spec>  :=  <num> [ <time_unit> ]
     <time_unit>  :=  "ns" | "nsec" | "us" | "usec" | "ms" | "msec" | "s" | "sec" | "m" | "min"
     <read_spec>  :=  "proc/statm" | "page-fault" | "pmu-cycle" | "pmu-cache" | "pmu-branch"
-    <cond_spec>  :=  "arg"<num> <cond_op> <num>
+    <cond_spec>  :=  "arg"<num> [ "/" <arg_type> ] <cond_op> ( <num> | <str> | <pattern> )
     <cond_op>    :=  "==" | "!=" | ">" | ">=" | "<" | "<=" | "&"
 
 The `depth` trigger is to change filter depth during execution of the function.

@@ -394,7 +394,7 @@ without filters.  Currently supported triggers are `depth`, `backtrace`,
                      "filter" | "notrace" | "hide" | "if:"<cond_spec>
     <time_spec>  :=  <num> [ <time_unit> ]
     <time_unit>  :=  "ns" | "nsec" | "us" | "usec" | "ms" | "msec" | "s" | "sec" | "m" | "min"
-    <cond_spec>  :=  "arg"<num> <cond_op> <num>
+    <cond_spec>  :=  "arg"<num> [ "/" <arg_type> ] <cond_op> ( <num> | <str> | <pattern> )
     <cond_op>    :=  "==" | "!=" | ">" | ">=" | "<" | "<=" | "&"
 
 The `depth` trigger is to change filter depth during execution of the function.
