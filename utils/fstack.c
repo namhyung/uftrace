@@ -655,9 +655,11 @@ int fstack_entry(struct uftrace_task_reader *task, struct uftrace_record *rstack
 			list_for_each_entry(spec, arg_list, list) {
 				int size = spec->size;
 
-				if (spec->idx == tr->cond.idx) {
-					memcpy(&val.v, data, spec->size);
-					found = true;
+				if (spec->type != ARG_TYPE_FLOAT && spec->idx == tr->cond.idx) {
+					if ((size_t)spec->size <= sizeof(val.v)) {
+						memcpy(&val.v, data, spec->size);
+						found = true;
+					}
 					break;
 				}
 
