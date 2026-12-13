@@ -650,12 +650,34 @@ int fstack_entry(struct uftrace_task_reader *task, struct uftrace_record *rstack
 			struct uftrace_arg_spec *spec;
 			void *data = task->args.data;
 			union uftrace_arg_val val = { .v = {} };
+			char sbuf[ARG_STR_MAX + 1];
 			bool found = false;
 
 			list_for_each_entry(spec, arg_list, list) {
 				int size = spec->size;
 
 				if (spec->type != ARG_TYPE_FLOAT && spec->idx == tr->cond.idx) {
+					if (spec->fmt == ARG_FMT_STR ||
+					    spec->fmt == ARG_FMT_STD_STRING) {
+						uint16_t slen;
+
+						if (tr->cond.type != COND_ARG_TYPE_STR)
+							break;
+
+						memcpy(&slen, data, sizeof(slen));
+						if (slen >= sizeof(sbuf))
+							break;
+
+						memcpy(sbuf, data + sizeof(slen), slen);
+						sbuf[slen] = '\0';
+						val.s = sbuf;
+						found = true;
+						break;
+					}
+
+					if (tr->cond.type == COND_ARG_TYPE_STR)
+						break;
+
 					if ((size_t)spec->size <= sizeof(val.v)) {
 						memcpy(&val.v, data, spec->size);
 						found = true;

@@ -1031,10 +1031,12 @@ enum filter_result mcount_entry_filter_check(struct mcount_thread_data *mtdp, un
 		struct mcount_arg_context ctx;
 		struct uftrace_arg_spec spec = {
 			.idx = tr->cond.idx,
-			.fmt = ARG_FMT_AUTO,
+			.fmt = tr->cond.fmt,
 			.size = tr->cond.size,
 			.type = ARG_TYPE_INDEX,
 		};
+		char buf[ARG_STR_MAX + 1];
+		bool matched;
 
 		mcount_memset4(&ctx, 0, sizeof(ctx));
 		ctx.regs = regs;
@@ -1043,8 +1045,23 @@ enum filter_result mcount_entry_filter_check(struct mcount_thread_data *mtdp, un
 
 		mcount_arch_get_arg(&ctx, &spec);
 
+		if (tr->cond.type == COND_ARG_TYPE_STR) {
+			/*
+			 * String copying and matching (e.g. snprintf, strcmp,
+			 * regexec) may clobber FP/SIMD argument registers.
+			 */
+			mcount_save_arch_context(&mtdp->arch);
+			copy_str_arg(buf, sizeof(buf), &spec, &ctx);
+			ctx.val.s = buf;
+			matched = uftrace_eval_cond(&tr->cond, &ctx.val);
+			mcount_restore_arch_context(&mtdp->arch);
+		}
+		else {
+			matched = uftrace_eval_cond(&tr->cond, &ctx.val);
+		}
+
 		/* keep the filter only if the condition is met */
-		if (!uftrace_eval_cond(&tr->cond, &ctx.val))
+		if (!matched)
 			tr->flags &= ~TRIGGER_FL_FILTER;
 	}
 

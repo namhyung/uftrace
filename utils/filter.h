@@ -72,6 +72,7 @@ enum filter_cond_arg_type {
 	COND_ARG_TYPE_SINT,
 	COND_ARG_TYPE_UINT,
 	COND_ARG_TYPE_FLOAT,
+	COND_ARG_TYPE_STR,
 };
 
 enum filter_cond_op {
@@ -88,6 +89,7 @@ struct uftrace_filter_cond {
 	uint16_t idx; /* argument index, 0 if disabled */
 	uint8_t type; /* enum filter_cond_arg_type */
 	uint8_t size;
+	uint8_t fmt; /* enum uftrace_arg_format */
 	enum filter_cond_op op;
 	union uftrace_arg_val val;
 };

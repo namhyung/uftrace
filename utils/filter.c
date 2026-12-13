@@ -56,6 +56,8 @@ static void snprintf_trigger_cond(char *buf, size_t len, struct uftrace_filter_c
 		snprintf(buf, len, "arg%d %s %ld", cond->idx, op, cond->val.i);
 	else if (cond->type == COND_ARG_TYPE_UINT)
 		snprintf(buf, len, "arg%d %s %lu", cond->idx, op, cond->val.u);
+	else if (cond->type == COND_ARG_TYPE_STR)
+		snprintf(buf, len, "arg%d %s %s", cond->idx, op, cond->val.patt.patt);
 	buf[len - 1] = '\0';
 }
 
@@ -185,6 +187,15 @@ struct uftrace_filter *uftrace_match_filter(uint64_t addr, struct uftrace_trigge
 		iter = rb_entry(parent, struct uftrace_filter, node);
 
 		if (match_ip(iter, addr)) {
+			/*
+			 * This can be a problem when agent replaces the filter
+			 * while this thread is preempted.  Especially when it
+			 * uses dynamic contents like arguments and condition
+			 * (for a string).
+			 *
+			 * It can deep-copy the trigger but it'd be terrible for
+			 * performance.
+			 */
 			*tr = iter->trigger;
 
 			pr_dbg2("filter match: %s\n", iter->name);
@@ -275,13 +286,45 @@ static void add_arg_spec(struct list_head *arg_list, struct uftrace_arg_spec *ar
 	}
 }
 
+static int init_cond_pattern(enum uftrace_pattern_type type, struct uftrace_pattern *p,
+			     const char *str)
+{
+	if (type == PATT_NONE)
+		type = PATT_REGEX;
+
+	if (type == PATT_REGEX || type == PATT_GLOB) {
+		if (strpbrk(str, REGEX_CHARS) == NULL)
+			type = PATT_SIMPLE;
+	}
+
+	p->type = type;
+	p->patt = xstrdup(str);
+
+	if (type == PATT_REGEX) {
+		if (regcomp(&p->re, str, REG_NOSUB | REG_EXTENDED)) {
+			pr_use("invalid regex pattern: %s\n", str);
+			free(p->patt);
+			p->patt = NULL;
+			p->type = PATT_NONE;
+			return -1;
+		}
+	}
+	return 0;
+}
+
 static void copy_filter_cond(struct uftrace_filter_cond *dst, struct uftrace_filter_cond *src)
 {
 	memcpy(dst, src, sizeof(*dst));
+
+	if (src->type == COND_ARG_TYPE_STR)
+		init_cond_pattern(src->val.patt.type, &dst->val.patt, src->val.patt.patt);
 }
 
 static void clear_filter_cond(struct uftrace_filter_cond *cond)
 {
+	if (cond->type == COND_ARG_TYPE_STR)
+		free_filter_pattern(&cond->val.patt);
+
 	memset(cond, 0, sizeof(*cond));
 }
 
@@ -382,37 +425,48 @@ bool uftrace_eval_cond(struct uftrace_filter_cond *cond, union uftrace_arg_val *
 
 	switch (cond->op) {
 	case FILTER_OP_EQ:
+		if (cond->type == COND_ARG_TYPE_STR)
+			return val->s && match_filter_pattern(&cond->val.patt, val->s);
 		return !memcmp(val->v, cond->val.v, cond->size);
 	case FILTER_OP_NE:
+		if (cond->type == COND_ARG_TYPE_STR)
+			return val->s && !match_filter_pattern(&cond->val.patt, val->s);
 		return !!memcmp(val->v, cond->val.v, cond->size);
 	case FILTER_OP_GT:
 		if (cond->type == COND_ARG_TYPE_SINT)
 			return val->i > cond->val.i;
-		else
+		else if (cond->type == COND_ARG_TYPE_UINT)
 			return val->u > cond->val.u;
+		break;
 	case FILTER_OP_GE:
 		if (cond->type == COND_ARG_TYPE_SINT)
 			return val->i >= cond->val.i;
-		else
+		else if (cond->type == COND_ARG_TYPE_UINT)
 			return val->u >= cond->val.u;
+		break;
 	case FILTER_OP_LT:
 		if (cond->type == COND_ARG_TYPE_SINT)
 			return val->i < cond->val.i;
-		else
+		else if (cond->type == COND_ARG_TYPE_UINT)
 			return val->u < cond->val.u;
+		break;
 	case FILTER_OP_LE:
 		if (cond->type == COND_ARG_TYPE_SINT)
 			return val->i <= cond->val.i;
-		else
+		else if (cond->type == COND_ARG_TYPE_UINT)
 			return val->u <= cond->val.u;
+		break;
 	case FILTER_OP_AND:
 		if (cond->type == COND_ARG_TYPE_SINT)
 			return val->i & cond->val.i;
-		else
+		else if (cond->type == COND_ARG_TYPE_UINT)
 			return val->u & cond->val.u;
+		break;
 	default:
-		return false;
+		break;
 	}
+
+	return false;
 }
 
 /**
@@ -884,6 +938,9 @@ static uint8_t convert_arg_condtype(struct uftrace_arg_spec *arg)
 		return COND_ARG_TYPE_UINT;
 	case ARG_FMT_FLOAT:
 		return COND_ARG_TYPE_FLOAT;
+	case ARG_FMT_STR:
+	case ARG_FMT_STD_STRING:
+		return COND_ARG_TYPE_STR;
 	default:
 		return COND_ARG_TYPE_NONE;
 	}
@@ -929,6 +986,7 @@ static int parse_cond_action(char *action, struct uftrace_trigger *tr,
 	cond.idx = arg->idx;
 	cond.type = convert_arg_condtype(arg);
 	cond.size = arg->size;
+	cond.fmt = arg->fmt;
 
 	if (cond.type == COND_ARG_TYPE_NONE || cond.type == COND_ARG_TYPE_FLOAT) {
 		/* floating-point is not supported as it can clobber FP registers */
@@ -961,12 +1019,35 @@ static int parse_cond_action(char *action, struct uftrace_trigger *tr,
 	case COND_ARG_TYPE_UINT:
 		cond.val.u = strtoul(pos, NULL, 0);
 		break;
+	case COND_ARG_TYPE_STR:
+		if (op == FILTER_OP_EQ || op == FILTER_OP_NE) {
+			size_t len = strlen(pos);
+
+			if (*pos == '"') {
+				if (len < 2 || pos[len - 1] != '"') {
+					pr_use("unterminated quote in string: %s\n", pos);
+					goto out;
+				}
+				pos[len - 1] = '\0';
+				pos++;
+			}
+			if (init_cond_pattern(setting->ptype, &cond.val.patt, pos) < 0)
+				goto out;
+		}
+		else {
+			pr_use("invalid op for string: %d\n", op);
+			goto out;
+		}
+		break;
 	default:
 		/* should not reach here */
 		break;
 	}
 
 	cond.op = op;
+
+	if (tr->flags & TRIGGER_FL_CONDITION)
+		clear_filter_cond(&tr->cond);
 	tr->cond = cond;
 	tr->flags |= TRIGGER_FL_CONDITION;
 
@@ -1376,6 +1457,8 @@ static void setup_trigger(const char *filter_str, struct uftrace_sym_info *sinfo
 		}
 
 next:
+		if (tr.flags & TRIGGER_FL_CONDITION)
+			clear_filter_cond(&tr.cond);
 		free_filter_pattern(&patt);
 		free(module);
 
@@ -2823,7 +2906,7 @@ TEST_CASE(locfilter_match)
 TEST_CASE(filter_setup_cond)
 {
 	struct uftrace_trigger tr = {};
-	struct uftrace_filter_setting setting = {};
+	struct uftrace_filter_setting setting = { .ptype = PATT_REGEX };
 	char val_str_ok1[] = "foo@filter,if:arg1==1234";
 	char val_str_ok2[] = "foo@filter,if:arg2 !=100";
 	char val_str_ok3[] = "foo@filter,if:arg3>= 5678";
@@ -2831,12 +2914,22 @@ TEST_CASE(filter_setup_cond)
 	char val_str_ok5[] = "foo@filter,if:arg5/i32 == 9876";
 	char val_str_ok6[] = "foo@filter,if:arg6/x != 0x1234";
 	char val_str_ok7[] = "foo@filter,if:arg1/u & 0x1000";
+	char val_str_ok8[] = "foo@filter,if:arg2/s==abcd";
+	char val_str_ok9[] = "foo@filter,if:arg3/s == ^a";
+	char val_str_ok10[] = "foo@filter,if:arg1/S == hello";
+	char val_str_ok11[] = "foo@filter,if:arg3/s != operator .*";
+	char val_str_ok12[] = "foo@filter,if:arg1/s == \" world\"";
+	char val_str_ok13[] = "foo@filter,if:arg2/s == \"\"";
 	char val_str_ng1[] = "foo@filter,if:name==1234"; /* named arg not supported */
 	char val_str_ng2[] = "foo@filter,if:fparg1==1234"; /* fparg not supported */
 	char val_str_ng3[] = "foo@filter,if:arg1~=1234"; /* op not supported */
 	char val_str_ng4[] = "foo@value,if:arg-1==1234"; /* negative arg index */
 	char val_str_ng5[] = "foo@filter,if:arg7==1234"; /* only support up to 6 args for now */
 	char val_str_ng6[] = "foo@filter,if:arg1%rdi==1234"; /* register argspec not supported */
+	char val_str_ng7[] = "foo@filter,if:arg1/s == [invalid"; /* invalid regex */
+	char val_str_ng8[] = "foo@filter,if:arg1/s =~ ^a"; /* pattern op removed */
+	char val_str_ng9[] = "foo@filter,if:arg1/s == \"unterminated"; /* unterminated quote */
+	char val_str_ng10[] = "foo@filter,if:arg1/s == \""; /* lone quote */
 	FILE *null_fp = fopen("/dev/null", "w");
 	FILE *saved_fp = outfp;
 
@@ -2882,6 +2975,61 @@ TEST_CASE(filter_setup_cond)
 	TEST_EQ(tr.cond.op, FILTER_OP_AND);
 	TEST_EQ(tr.cond.val.u, 0x1000);
 
+	pr_dbg("check filter cond: %s\n", val_str_ok8);
+	TEST_EQ(setup_trigger_action(val_str_ok8, &tr, NULL, 0, &setting), 0);
+	TEST_EQ(tr.cond.idx, 2);
+	TEST_EQ(tr.cond.op, FILTER_OP_EQ);
+	TEST_EQ(tr.cond.type, COND_ARG_TYPE_STR);
+	TEST_EQ(tr.cond.fmt, ARG_FMT_STR);
+	TEST_EQ(tr.cond.val.patt.type, PATT_SIMPLE);
+	TEST_STREQ(tr.cond.val.patt.patt, "abcd");
+
+	pr_dbg("check filter cond: %s\n", val_str_ok9);
+	TEST_EQ(setup_trigger_action(val_str_ok9, &tr, NULL, 0, &setting), 0);
+	TEST_EQ(tr.cond.idx, 3);
+	TEST_EQ(tr.cond.op, FILTER_OP_EQ);
+	TEST_EQ(tr.cond.type, COND_ARG_TYPE_STR);
+	TEST_EQ(tr.cond.fmt, ARG_FMT_STR);
+	TEST_EQ(tr.cond.val.patt.type, PATT_REGEX);
+	TEST_STREQ(tr.cond.val.patt.patt, "^a");
+
+	pr_dbg("check filter cond: %s\n", val_str_ok10);
+	TEST_EQ(setup_trigger_action(val_str_ok10, &tr, NULL, 0, &setting), 0);
+	TEST_EQ(tr.cond.idx, 1);
+	TEST_EQ(tr.cond.op, FILTER_OP_EQ);
+	TEST_EQ(tr.cond.type, COND_ARG_TYPE_STR);
+	TEST_EQ(tr.cond.fmt, ARG_FMT_STD_STRING);
+	TEST_EQ(tr.cond.val.patt.type, PATT_SIMPLE);
+	TEST_STREQ(tr.cond.val.patt.patt, "hello");
+
+	pr_dbg("check filter cond: %s\n", val_str_ok11);
+	TEST_EQ(setup_trigger_action(val_str_ok11, &tr, NULL, 0, &setting), 0);
+	TEST_EQ(tr.cond.idx, 3);
+	TEST_EQ(tr.cond.op, FILTER_OP_NE);
+	TEST_EQ(tr.cond.type, COND_ARG_TYPE_STR);
+	TEST_EQ(tr.cond.fmt, ARG_FMT_STR);
+	TEST_EQ(tr.cond.val.patt.type, PATT_REGEX);
+	TEST_STREQ(tr.cond.val.patt.patt, "operator .*");
+
+	pr_dbg("check filter cond: %s\n", val_str_ok12);
+	TEST_EQ(setup_trigger_action(val_str_ok12, &tr, NULL, 0, &setting), 0);
+	TEST_EQ(tr.cond.idx, 1);
+	TEST_EQ(tr.cond.op, FILTER_OP_EQ);
+	TEST_EQ(tr.cond.type, COND_ARG_TYPE_STR);
+	TEST_EQ(tr.cond.fmt, ARG_FMT_STR);
+	TEST_EQ(tr.cond.val.patt.type, PATT_SIMPLE);
+	TEST_STREQ(tr.cond.val.patt.patt, " world");
+
+	pr_dbg("check filter cond: %s\n", val_str_ok13);
+	TEST_EQ(setup_trigger_action(val_str_ok13, &tr, NULL, 0, &setting), 0);
+	TEST_EQ(tr.cond.idx, 2);
+	TEST_EQ(tr.cond.op, FILTER_OP_EQ);
+	TEST_EQ(tr.cond.type, COND_ARG_TYPE_STR);
+	TEST_EQ(tr.cond.fmt, ARG_FMT_STR);
+	TEST_EQ(tr.cond.val.patt.type, PATT_SIMPLE);
+	TEST_STREQ(tr.cond.val.patt.patt, "");
+
+	clear_filter_cond(&tr.cond);
 	memset(&tr, 0, sizeof(tr));
 	/* suppress usage error messages */
 	if (!debug)
@@ -2893,6 +3041,10 @@ TEST_CASE(filter_setup_cond)
 	TEST_NE(setup_trigger_action(val_str_ng4, &tr, NULL, 0, &setting), 0);
 	TEST_NE(setup_trigger_action(val_str_ng5, &tr, NULL, 0, &setting), 0);
 	TEST_NE(setup_trigger_action(val_str_ng6, &tr, NULL, 0, &setting), 0);
+	TEST_NE(setup_trigger_action(val_str_ng7, &tr, NULL, 0, &setting), 0);
+	TEST_NE(setup_trigger_action(val_str_ng8, &tr, NULL, 0, &setting), 0);
+	TEST_NE(setup_trigger_action(val_str_ng9, &tr, NULL, 0, &setting), 0);
+	TEST_NE(setup_trigger_action(val_str_ng10, &tr, NULL, 0, &setting), 0);
 
 	if (!debug)
 		outfp = saved_fp;
@@ -2901,6 +3053,7 @@ TEST_CASE(filter_setup_cond)
 	TEST_EQ(tr.cond.idx, 0);
 	TEST_EQ(tr.cond.type, 0);
 	TEST_EQ(tr.cond.size, 0);
+	TEST_EQ(tr.cond.fmt, 0);
 	TEST_EQ(tr.cond.op, 0);
 	TEST_EQ(tr.cond.val.i, 0);
 
@@ -3021,6 +3174,63 @@ TEST_CASE(filter_eval_cond)
 	TEST_EQ(uftrace_eval_cond(&cond, &val), true);
 	val.u = 0x81;
 	TEST_EQ(uftrace_eval_cond(&cond, &val), true);
+
+	pr_dbg("check filter cond: arg/s == abcd\n");
+	cond.op = FILTER_OP_EQ;
+	cond.type = COND_ARG_TYPE_STR;
+	TEST_EQ(init_cond_pattern(PATT_REGEX, &cond.val.patt, "abcd"), 0);
+
+	val.s = "abcd";
+	TEST_EQ(uftrace_eval_cond(&cond, &val), true);
+	val.s = "abcde";
+	TEST_EQ(uftrace_eval_cond(&cond, &val), false);
+	val.s = "ABCD";
+	TEST_EQ(uftrace_eval_cond(&cond, &val), false);
+	free_filter_pattern(&cond.val.patt);
+
+	pr_dbg("check filter cond: arg/s != abcd\n");
+	cond.op = FILTER_OP_NE;
+	cond.type = COND_ARG_TYPE_STR;
+	TEST_EQ(init_cond_pattern(PATT_REGEX, &cond.val.patt, "abcd"), 0);
+
+	val.s = "abcd";
+	TEST_EQ(uftrace_eval_cond(&cond, &val), false);
+	val.s = "ABCD";
+	TEST_EQ(uftrace_eval_cond(&cond, &val), true);
+	free_filter_pattern(&cond.val.patt);
+
+	pr_dbg("check filter cond: arg/s == ^abc\n");
+	cond.op = FILTER_OP_EQ;
+	cond.type = COND_ARG_TYPE_STR;
+	TEST_EQ(init_cond_pattern(PATT_REGEX, &cond.val.patt, "^abc"), 0);
+
+	val.s = "abcd";
+	TEST_EQ(uftrace_eval_cond(&cond, &val), true);
+	val.s = "ABCD";
+	TEST_EQ(uftrace_eval_cond(&cond, &val), false);
+	free_filter_pattern(&cond.val.patt);
+
+	pr_dbg("check filter cond: arg/s != ^abc\n");
+	cond.op = FILTER_OP_NE;
+	cond.type = COND_ARG_TYPE_STR;
+	TEST_EQ(init_cond_pattern(PATT_REGEX, &cond.val.patt, "^abc"), 0);
+
+	val.s = "abcd";
+	TEST_EQ(uftrace_eval_cond(&cond, &val), false);
+	val.s = "ABCD";
+	TEST_EQ(uftrace_eval_cond(&cond, &val), true);
+	free_filter_pattern(&cond.val.patt);
+
+	pr_dbg("check filter cond: arg/s == ab* (glob)\n");
+	cond.op = FILTER_OP_EQ;
+	cond.type = COND_ARG_TYPE_STR;
+	TEST_EQ(init_cond_pattern(PATT_GLOB, &cond.val.patt, "ab*"), 0);
+
+	val.s = "abcd";
+	TEST_EQ(uftrace_eval_cond(&cond, &val), true);
+	val.s = "ABCD";
+	TEST_EQ(uftrace_eval_cond(&cond, &val), false);
+	free_filter_pattern(&cond.val.patt);
 
 	return TEST_OK;
 }

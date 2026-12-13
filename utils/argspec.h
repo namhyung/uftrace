@@ -95,6 +95,7 @@ union uftrace_arg_val {
 		long hi;
 	} ll;
 	unsigned char v[16];
+	struct uftrace_pattern patt;
 };
 
 struct uftrace_dbg_info;
