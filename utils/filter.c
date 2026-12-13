@@ -42,6 +42,11 @@ static void snprintf_trigger_cond(char *buf, size_t len, struct uftrace_filter_c
 	const char *op_str[] = { "==", "!=", ">", ">=", "<", "<=", "&" };
 	const char *op = "??";
 
+	if (len == 0)
+		return;
+
+	buf[0] = '\0';
+
 	if (cond->op < (int)ARRAY_SIZE(op_str))
 		op = op_str[cond->op];
 
