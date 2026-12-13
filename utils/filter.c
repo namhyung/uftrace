@@ -279,12 +279,12 @@ void update_trigger(struct uftrace_filter *filter, struct uftrace_trigger *tr, b
 	filter->trigger.flags |= tr->flags;
 
 	if (tr->flags & TRIGGER_FL_CLEAR) {
-		filter->trigger.flags &= ~tr->clear_flags;
 		if (tr->clear_flags & TRIGGER_FL_FILTER) {
 			tr->fmode = filter->trigger.fmode; /* read from tree before deleting */
 			/* updating filter also updates condition */
 			tr->clear_flags |= TRIGGER_FL_CONDITION;
 		}
+		filter->trigger.flags &= ~tr->clear_flags;
 		if (tr->clear_flags & TRIGGER_FL_CONDITION)
 			memset(&filter->trigger.cond, 0, sizeof(tr->cond));
 	}
