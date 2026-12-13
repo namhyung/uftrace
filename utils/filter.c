@@ -18,6 +18,8 @@
 #include "utils/symbol.h"
 #include "utils/utils.h"
 
+#define STR_LEN_MAX 100
+
 static void snprintf_trigger_read(char *buf, size_t len, enum trigger_read_type type)
 {
 	buf[0] = '\0';
@@ -54,6 +56,7 @@ static void snprintf_trigger_cond(char *buf, size_t len, struct uftrace_filter_c
 		snprintf(buf, len, "arg%d %s %ld", cond->idx, op, cond->val.i);
 	else if (cond->type == COND_ARG_TYPE_UINT)
 		snprintf(buf, len, "arg%d %s %lu", cond->idx, op, cond->val.u);
+	buf[len - 1] = '\0';
 }
 
 static void print_trigger(struct uftrace_trigger *tr)
@@ -64,17 +67,16 @@ static void print_trigger(struct uftrace_trigger *tr)
 		pr_dbg("\ttrigger: depth %d\n", tr->depth);
 	if (tr->flags & TRIGGER_FL_FILTER) {
 		if (tr->fmode == FILTER_MODE_IN)
-			pr_dbg("\ttrigger: filter IN");
+			pr_dbg("\ttrigger: filter IN\n");
 		else if (tr->fmode == FILTER_MODE_OUT)
-			pr_dbg("\ttrigger: filter OUT");
+			pr_dbg("\ttrigger: filter OUT\n");
 
 		if (tr->flags & TRIGGER_FL_CONDITION) {
-			char buf[64];
+			char buf[STR_LEN_MAX + 10];
 
 			snprintf_trigger_cond(buf, sizeof(buf), &tr->cond);
-			pr_dbg("\tif %s", buf);
+			pr_dbg("\ttrigger:   if %s\n", buf);
 		}
-		pr_dbg("\n");
 	}
 	if (tr->flags & TRIGGER_FL_LOC) {
 		if (tr->lmode == FILTER_MODE_IN)
