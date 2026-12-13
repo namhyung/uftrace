@@ -446,10 +446,8 @@ static unsigned save_to_argbuf(void *argbuf, struct list_head *args_spec,
 				 * So doesn't work on others such as libc++.
 				 */
 				long *base = ctx->val.p;
-				long *_M_string_length = base + 1;
 				if (check_mem_region(ctx, (unsigned long)base)) {
 					char *_M_dataplus = (char *)(*base);
-					len = *_M_string_length;
 					str = _M_dataplus;
 				}
 			}
@@ -489,10 +487,16 @@ static unsigned save_to_argbuf(void *argbuf, struct list_head *args_spec,
 			}
 			else {
 				const char null_str[4] = { 'N', 'U', 'L', 'L' };
+				char *dst = ptr + 2;
+				size_t avail = max_size - total_size;
 
 				len = sizeof(null_str);
+				if ((size_t)len > avail)
+					len = avail;
 				mcount_memcpy1(ptr, &len, sizeof(len));
-				mcount_memcpy1(ptr + 2, null_str, len);
+				mcount_memcpy1(dst, null_str, len);
+				if ((size_t)len < avail)
+					dst[len] = '\0';
 			}
 			size = ALIGN(len + 2, 4);
 		}

@@ -42,6 +42,11 @@ static void snprintf_trigger_cond(char *buf, size_t len, struct uftrace_filter_c
 	const char *op_str[] = { "==", "!=", ">", ">=", "<", "<=", "&" };
 	const char *op = "??";
 
+	if (len == 0)
+		return;
+
+	buf[0] = '\0';
+
 	if (cond->op < (int)ARRAY_SIZE(op_str))
 		op = op_str[cond->op];
 
@@ -279,12 +284,12 @@ void update_trigger(struct uftrace_filter *filter, struct uftrace_trigger *tr, b
 	filter->trigger.flags |= tr->flags;
 
 	if (tr->flags & TRIGGER_FL_CLEAR) {
-		filter->trigger.flags &= ~tr->clear_flags;
 		if (tr->clear_flags & TRIGGER_FL_FILTER) {
 			tr->fmode = filter->trigger.fmode; /* read from tree before deleting */
 			/* updating filter also updates condition */
 			tr->clear_flags |= TRIGGER_FL_CONDITION;
 		}
+		filter->trigger.flags &= ~tr->clear_flags;
 		if (tr->clear_flags & TRIGGER_FL_CONDITION)
 			memset(&filter->trigger.cond, 0, sizeof(tr->cond));
 	}
@@ -878,6 +883,7 @@ static int parse_cond_action(char *action, struct uftrace_trigger *tr,
 	int op = -1;
 	int ret = -1;
 	struct uftrace_arg_spec *arg;
+	struct uftrace_filter_cond cond = {};
 
 	pos = strpbrk(expr, "!<=>&");
 	if (pos == NULL) {
@@ -898,15 +904,16 @@ static int parse_cond_action(char *action, struct uftrace_trigger *tr,
 		return -1;
 	}
 
-	if (arg->idx < 1 || arg->idx > 6) { /* don't support retval */
-		pr_use("only support up to 6 argument for now\n");
+	if (arg->type != ARG_TYPE_INDEX || arg->idx < 1 || arg->idx > 6) {
+		pr_use("only support arg1..arg6 for now\n");
 		goto out;
 	}
 
-	tr->cond.type = convert_arg_condtype(arg);
-	tr->cond.size = arg->size;
+	cond.idx = arg->idx;
+	cond.type = convert_arg_condtype(arg);
+	cond.size = arg->size;
 
-	if (tr->cond.type == COND_ARG_TYPE_NONE || tr->cond.type == COND_ARG_TYPE_FLOAT) {
+	if (cond.type == COND_ARG_TYPE_NONE || cond.type == COND_ARG_TYPE_FLOAT) {
 		/* floating-point is not supported as it can clobber FP registers */
 		pr_use("not supported argument format: %d\n", arg->fmt);
 		goto out;
@@ -930,20 +937,20 @@ static int parse_cond_action(char *action, struct uftrace_trigger *tr,
 	while (*pos == ' ')
 		pos++;
 
-	switch (tr->cond.type) {
+	switch (cond.type) {
 	case COND_ARG_TYPE_SINT:
-		tr->cond.val.i = strtol(pos, NULL, 0);
+		cond.val.i = strtol(pos, NULL, 0);
 		break;
 	case COND_ARG_TYPE_UINT:
-		tr->cond.val.u = strtoul(pos, NULL, 0);
+		cond.val.u = strtoul(pos, NULL, 0);
 		break;
 	default:
 		/* should not reach here */
 		break;
 	}
 
-	tr->cond.idx = arg->idx;
-	tr->cond.op = op;
+	cond.op = op;
+	tr->cond = cond;
 	tr->flags |= TRIGGER_FL_CONDITION;
 
 	ret = 0;
@@ -2805,6 +2812,7 @@ TEST_CASE(filter_setup_cond)
 	char val_str_ng3[] = "foo@filter,if:arg1~=1234"; /* op not supported */
 	char val_str_ng4[] = "foo@value,if:arg-1==1234"; /* negative arg index */
 	char val_str_ng5[] = "foo@filter,if:arg7==1234"; /* only support up to 6 args for now */
+	char val_str_ng6[] = "foo@filter,if:arg1%rdi==1234"; /* register argspec not supported */
 	FILE *null_fp = fopen("/dev/null", "w");
 	FILE *saved_fp = outfp;
 
@@ -2860,12 +2868,15 @@ TEST_CASE(filter_setup_cond)
 	TEST_NE(setup_trigger_action(val_str_ng3, &tr, NULL, 0, &setting), 0);
 	TEST_NE(setup_trigger_action(val_str_ng4, &tr, NULL, 0, &setting), 0);
 	TEST_NE(setup_trigger_action(val_str_ng5, &tr, NULL, 0, &setting), 0);
+	TEST_NE(setup_trigger_action(val_str_ng6, &tr, NULL, 0, &setting), 0);
 
 	if (!debug)
 		outfp = saved_fp;
 
 	/* failed function should not set any fields */
 	TEST_EQ(tr.cond.idx, 0);
+	TEST_EQ(tr.cond.type, 0);
+	TEST_EQ(tr.cond.size, 0);
 	TEST_EQ(tr.cond.op, 0);
 	TEST_EQ(tr.cond.val.i, 0);
 
