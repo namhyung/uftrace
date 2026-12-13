@@ -434,6 +434,8 @@ void save_trigger_read(struct mcount_thread_data *mtdp, struct mcount_ret_stack 
 		       enum trigger_read_type type, bool diff);
 void save_callsite_event(struct mcount_thread_data *mtdp, struct mcount_ret_stack *rstack);
 struct uftrace_triggers_info *mcount_trigger_init(struct uftrace_filter_setting *filter_setting);
+int copy_str_arg(char *dst, size_t size, struct uftrace_arg_spec *spec,
+		 struct mcount_arg_context *ctx);
 #else /* DISABLE_MCOUNT_FILTER */
 /*
  * These are for fast libmcount libraries without filters.

@@ -30,6 +30,8 @@ enum uftrace_arg_format {
 /* should match with uftrace_arg_format above */
 #define ARG_SPEC_CHARS "diuxoscfSpet"
 
+#define ARG_STR_MAX 98
+
 /**
  * uftrace_arg_spec contains arguments and return value info.
  *
