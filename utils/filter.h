@@ -1,7 +1,6 @@
 #ifndef UFTRACE_FILTER_H
 #define UFTRACE_FILTER_H
 
-#include <regex.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -114,19 +113,6 @@ struct uftrace_filter {
 	uint64_t end;
 	struct list_head args;
 	struct uftrace_trigger trigger;
-};
-
-enum uftrace_pattern_type {
-	PATT_NONE,
-	PATT_SIMPLE,
-	PATT_REGEX,
-	PATT_GLOB,
-};
-
-struct uftrace_pattern {
-	enum uftrace_pattern_type type;
-	char *patt;
-	regex_t re;
 };
 
 enum uftrace_trace_state {
