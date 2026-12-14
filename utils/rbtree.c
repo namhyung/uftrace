@@ -362,3 +362,115 @@ void rb_replace_node(struct rb_node *victim, struct rb_node *new_entry, struct r
 	/* Copy the pointers/colour from the victim to the replacement */
 	*new_entry = *victim;
 }
+
+#ifdef UNIT_TEST
+#include "utils/utils.h"
+
+struct test_rb_node {
+	struct rb_node node;
+	int key;
+};
+
+static void test_rb_insert(struct rb_root *root, struct test_rb_node *entry)
+{
+	struct rb_node **p = &root->rb_node;
+	struct rb_node *parent = NULL;
+	struct test_rb_node *iter;
+
+	while (*p) {
+		parent = *p;
+		iter = rb_entry(parent, struct test_rb_node, node);
+
+		if (entry->key < iter->key)
+			p = &parent->rb_left;
+		else
+			p = &parent->rb_right;
+	}
+
+	rb_link_node(&entry->node, parent, p);
+	rb_insert_color(&entry->node, root);
+}
+
+TEST_CASE(rbtree_basic)
+{
+	struct rb_root root = RB_ROOT;
+	struct test_rb_node nodes[64];
+	struct test_rb_node repl[3];
+	struct rb_node *n;
+	int i, key;
+
+	pr_dbg("check empty tree and cleared node\n");
+	TEST_EQ(rb_first(&root), NULL);
+	TEST_EQ(rb_last(&root), NULL);
+	RB_CLEAR_NODE(&nodes[0].node);
+	TEST_EQ(rb_next(&nodes[0].node), NULL);
+	TEST_EQ(rb_prev(&nodes[0].node), NULL);
+
+	pr_dbg("insert 64 nodes in scrambled order\n");
+	for (i = 0; i < 64; i++) {
+		key = (i * 37 + 13) % 64;
+		nodes[key].key = key;
+		test_rb_insert(&root, &nodes[key]);
+	}
+
+	pr_dbg("traverse forward and backward\n");
+	i = 0;
+	for (n = rb_first(&root); n; n = rb_next(n), i++)
+		TEST_EQ(rb_entry(n, struct test_rb_node, node)->key, i);
+	TEST_EQ(i, 64);
+
+	i = 63;
+	for (n = rb_last(&root); n; n = rb_prev(n), i--)
+		TEST_EQ(rb_entry(n, struct test_rb_node, node)->key, i);
+	TEST_EQ(i, -1);
+
+	pr_dbg("replace root, left, and right nodes\n");
+	n = root.rb_node;
+	repl[0].key = rb_entry(n, struct test_rb_node, node)->key;
+	rb_replace_node(n, &repl[0].node, &root);
+	TEST_EQ(root.rb_node, &repl[0].node);
+
+	n = root.rb_node->rb_left;
+	repl[1].key = rb_entry(n, struct test_rb_node, node)->key;
+	rb_replace_node(n, &repl[1].node, &root);
+	TEST_EQ(root.rb_node->rb_left, &repl[1].node);
+
+	n = root.rb_node->rb_right;
+	repl[2].key = rb_entry(n, struct test_rb_node, node)->key;
+	rb_replace_node(n, &repl[2].node, &root);
+	TEST_EQ(root.rb_node->rb_right, &repl[2].node);
+
+	pr_dbg("erase all nodes in scrambled order\n");
+	for (i = 0; i < 64; i++) {
+		key = (i * 29 + 7) % 64;
+		n = &nodes[key].node;
+		if (key == repl[0].key)
+			n = &repl[0].node;
+		else if (key == repl[1].key)
+			n = &repl[1].node;
+		else if (key == repl[2].key)
+			n = &repl[2].node;
+		rb_erase(n, &root);
+	}
+	TEST_EQ(RB_EMPTY_ROOT(&root), true);
+
+	pr_dbg("insert and erase in ascending and descending order\n");
+	for (i = 0; i < 32; i++) {
+		nodes[i].key = i;
+		test_rb_insert(&root, &nodes[i]);
+	}
+	for (i = 0; i < 32; i++)
+		rb_erase(&nodes[i].node, &root);
+	TEST_EQ(RB_EMPTY_ROOT(&root), true);
+
+	for (i = 31; i >= 0; i--) {
+		nodes[i].key = i;
+		test_rb_insert(&root, &nodes[i]);
+	}
+	for (i = 31; i >= 0; i--)
+		rb_erase(&nodes[i].node, &root);
+	TEST_EQ(RB_EMPTY_ROOT(&root), true);
+
+	return TEST_OK;
+}
+#endif /* UNIT_TEST */
