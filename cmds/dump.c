@@ -2013,4 +2013,88 @@ TEST_CASE(dump_command2)
 	release_test_data(&opts, &handle);
 	return TEST_OK;
 }
+
+TEST_CASE(dump_command3)
+{
+	struct uftrace_opts opts = {
+		.dirname = "dump-flame-test",
+		.exename = read_exename(),
+		.max_stack = 10,
+		.depth = OPT_DEPTH_DEFAULT,
+		.sample_time = 1,
+	};
+	struct uftrace_data handle;
+	struct uftrace_flame_dump dump = {
+		.ops = {
+			.header = dump_flame_header,
+			.task_rstack = dump_flame_task_rstack,
+			.kernel_func = dump_flame_kernel_rstack,
+			.footer = dump_flame_footer,
+		},
+		.tasks = RB_ROOT,
+		.sample_time = opts.sample_time,
+	};
+
+	TEST_EQ(prepare_test_data(&opts, &handle), 0);
+
+	pr_dbg("dump contents in flamegraph format\n");
+	do_dump_replay(&dump.ops, &opts, &handle);
+
+	release_test_data(&opts, &handle);
+	return TEST_OK;
+}
+
+TEST_CASE(dump_command4)
+{
+	struct uftrace_opts opts = {
+		.dirname = "dump-graphviz-test",
+		.exename = read_exename(),
+		.max_stack = 10,
+		.depth = OPT_DEPTH_DEFAULT,
+	};
+	struct uftrace_data handle;
+	struct uftrace_graphviz_dump dump = {
+		.ops = {
+			.header = dump_graphviz_header,
+			.task_rstack = dump_graphviz_task_rstack,
+			.kernel_func = dump_graphviz_kernel_rstack,
+			.footer = dump_graphviz_footer,
+		},
+	};
+
+	TEST_EQ(prepare_test_data(&opts, &handle), 0);
+
+	pr_dbg("dump contents in graphviz format\n");
+	do_dump_replay(&dump.ops, &opts, &handle);
+
+	release_test_data(&opts, &handle);
+	return TEST_OK;
+}
+
+TEST_CASE(dump_command5)
+{
+	struct uftrace_opts opts = {
+		.dirname = "dump-mermaid-test",
+		.exename = read_exename(),
+		.max_stack = 10,
+		.depth = OPT_DEPTH_DEFAULT,
+	};
+	struct uftrace_data handle;
+	struct uftrace_mermaid_dump dump = {
+		.ops = {
+			.header = dump_mermaid_header,
+			.task_rstack = dump_mermaid_task_rstack,
+			.kernel_func = dump_mermaid_kernel_rstack,
+			.footer = dump_mermaid_footer,
+		},
+	};
+
+	TEST_EQ(prepare_test_data(&opts, &handle), 0);
+
+	pr_dbg("dump contents in mermaid format\n");
+	do_dump_replay(&dump.ops, &opts, &handle);
+
+	release_test_data(&opts, &handle);
+	return TEST_OK;
+}
 #endif /* UNIT_TEST */
