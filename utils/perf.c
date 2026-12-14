@@ -633,3 +633,194 @@ add_it:
 
 	handle->perf_event_processed = true;
 }
+
+#ifdef UNIT_TEST
+static void write_perf_event(FILE *fp, uint32_t type, uint16_t misc, const void *body, size_t len)
+{
+	struct perf_event_header h = {
+		.type = type,
+		.misc = misc,
+		.size = sizeof(h) + len,
+	};
+
+	fwrite(&h, sizeof(h), 1, fp);
+	fwrite(body, len, 1, fp);
+}
+
+TEST_CASE(perf_read)
+{
+	struct uftrace_opts opts = {
+		.dirname = "perf-event-test",
+		.exename = read_exename(),
+		.max_stack = 10,
+		.depth = OPT_DEPTH_DEFAULT,
+	};
+	struct uftrace_data handle;
+	struct uftrace_task *t;
+	struct uftrace_task_reader *tr;
+	struct perf_task_event te = {};
+	struct perf_comm_event ce = {};
+	struct perf_context_switch_event se = {};
+	uint64_t dummy = 0;
+	char path[64];
+	FILE *fp;
+
+	TEST_EQ(prepare_test_data(&opts, &handle), 0);
+
+	pr_dbg("create synthetic perf-cpu0.dat and perf-cpu1.dat\n");
+	snprintf(path, sizeof(path), "%s/perf-cpu0.dat", opts.dirname);
+	fp = fopen(path, "w");
+	TEST_NE(fp, NULL);
+
+	/* unknown event to be skipped */
+	write_perf_event(fp, 999, 0, &dummy, sizeof(dummy));
+
+	/* FORK event */
+	te.pid = 10;
+	te.ppid = 1;
+	te.tid = 10;
+	te.time = 110;
+	write_perf_event(fp, PERF_RECORD_FORK, 0, &te, sizeof(te));
+
+	/* COMM event */
+	ce.pid = 10;
+	ce.tid = 10;
+	strcpy(ce.comm, "newcomm");
+	ce.sample_id.pid = 10;
+	ce.sample_id.tid = 10;
+	ce.sample_id.time = 120;
+	write_perf_event(fp, PERF_RECORD_COMM, PERF_RECORD_MISC_COMM_EXEC, &ce, sizeof(ce));
+
+	/* short schedule out/in pair (delta 5 < time_filter 10 -> filtered) */
+	se.sample_id.pid = 10;
+	se.sample_id.tid = 10;
+	se.sample_id.time = 130;
+	write_perf_event(fp, PERF_RECORD_SWITCH, PERF_RECORD_MISC_SWITCH_OUT, &se, sizeof(se));
+	se.sample_id.time = 135;
+	write_perf_event(fp, PERF_RECORD_SWITCH, 0, &se, sizeof(se));
+
+	/* longer preempt schedule out/in pair (delta 50 >= time_filter 10 -> kept) */
+	se.sample_id.time = 150;
+	write_perf_event(fp, PERF_RECORD_SWITCH,
+			 PERF_RECORD_MISC_SWITCH_OUT | PERF_RECORD_MISC_SWITCH_OUT_PREEMPT, &se,
+			 sizeof(se));
+	se.sample_id.time = 200;
+	write_perf_event(fp, PERF_RECORD_SWITCH, 0, &se, sizeof(se));
+
+	/* EXIT event */
+	te.time = 210;
+	write_perf_event(fp, PERF_RECORD_EXIT, 0, &te, sizeof(te));
+	fclose(fp);
+
+	snprintf(path, sizeof(path), "%s/perf-cpu1.dat", opts.dirname);
+	fp = fopen(path, "w");
+	TEST_NE(fp, NULL);
+	se.sample_id.pid = 10;
+	se.sample_id.tid = 20;
+	se.sample_id.time = 125;
+	write_perf_event(fp, PERF_RECORD_SWITCH, PERF_RECORD_MISC_SWITCH_OUT, &se, sizeof(se));
+	fclose(fp);
+
+	pr_dbg("setup perf data and update task comm\n");
+	TEST_EQ(setup_perf_data(&handle), 0);
+	TEST_EQ(setup_perf_data(&handle), 0);
+	TEST_EQ(handle.nr_perf, 2);
+
+	update_perf_task_comm(&handle);
+	t = find_task(&handle.sessions, 10);
+	TEST_NE(t, NULL);
+	TEST_STREQ(t->comm, "newcomm");
+
+	pr_dbg("process perf events with time filter\n");
+	handle.time_filter = 10;
+	process_perf_event(&handle);
+	TEST_EQ(handle.perf_event_processed, true);
+	/* second call is a no-op */
+	process_perf_event(&handle);
+
+	tr = get_task_handle(&handle, 10);
+	TEST_NE(tr, NULL);
+	/* FORK, COMM, SWITCH_OUT_PREEMPT, SWITCH_IN, EXIT = 5 events */
+	TEST_EQ(tr->event_list.count, 5);
+	while (tr->event_list.count > 0)
+		delete_last_rstack_list(&tr->event_list);
+
+	tr = get_task_handle(&handle, 20);
+	TEST_NE(tr, NULL);
+	TEST_EQ(tr->event_list.count, 1);
+	delete_last_rstack_list(&tr->event_list);
+
+	finish_perf_data(&handle);
+	release_test_data(&opts, &handle);
+	return TEST_OK;
+}
+
+#ifdef HAVE_PERF_CLOCKID
+TEST_CASE(perf_record_ring)
+{
+	struct {
+		struct perf_event_mmap_page pc;
+		unsigned char data[64];
+	} ring;
+	void *pages[1] = { &ring };
+	uint64_t pos[1] = { 0 };
+	FILE *fps[1];
+	struct uftrace_perf_writer perf = {
+		.page = pages,
+		.data_pos = pos,
+		.fp = fps,
+		.nr_event = 1,
+	};
+	char *buf = NULL;
+	size_t len = 0;
+	int i;
+	FILE *dev_null;
+
+	memset(&ring, 0, sizeof(ring));
+	ring.pc.data_offset = offsetof(typeof(ring), data);
+	ring.pc.data_size = sizeof(ring.data);
+	for (i = 0; i < 64; i++)
+		ring.data[i] = (unsigned char)i;
+
+	fps[0] = open_memstream(&buf, &len);
+	TEST_NE(fps[0], NULL);
+
+	pr_dbg("check invalid cpu and empty ring\n");
+	record_perf_data(&perf, -1, -1);
+	record_perf_data(&perf, 0, -1);
+	TEST_EQ(pos[0], 0);
+
+	pr_dbg("check contiguous and wrap-around ring reads\n");
+	ring.pc.data_head = 16;
+	record_perf_data(&perf, 0, -1);
+	TEST_EQ(pos[0], 16);
+	TEST_EQ(ring.pc.data_tail, 16);
+
+	pos[0] = 48;
+	ring.pc.data_head = 80;
+	record_perf_data(&perf, 0, -1);
+	TEST_EQ(pos[0], 80);
+	TEST_EQ(ring.pc.data_tail, 80);
+
+	pr_dbg("check ring overflow handling\n");
+	dev_null = fopen("/dev/null", "w");
+	TEST_NE(dev_null, NULL);
+	logfp = dev_null;
+	ring.pc.data_head = 200;
+	record_perf_data(&perf, 0, -1);
+	logfp = stdout;
+	fclose(dev_null);
+	TEST_EQ(pos[0], 200);
+	TEST_EQ(ring.pc.data_tail, 200);
+
+	fclose(fps[0]);
+	TEST_EQ(len, 48);
+	TEST_MEMEQ(buf, ring.data, 16);
+	TEST_MEMEQ(buf + 16, ring.data + 48, 16);
+	TEST_MEMEQ(buf + 32, ring.data, 16);
+
+	free(buf);
+	return TEST_OK;
+}
+#endif /* HAVE_PERF_CLOCKID */
+#endif /* UNIT_TEST */
