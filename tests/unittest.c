@@ -73,6 +73,7 @@ static void set_debug_domain(struct uftrace_unit_test *test)
 		{ "argspec", DBG_FILTER },
 		{ "trigger", DBG_FILTER },
 		{ "python", DBG_UFTRACE },
+		{ "command", DBG_UFTRACE },
 	};
 	unsigned int i;
 	int count = 0;
