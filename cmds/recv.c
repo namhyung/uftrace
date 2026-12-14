@@ -768,3 +768,114 @@ int command_recv(int argc, char *argv[], struct uftrace_opts *opts)
 	close(sock);
 	return 0;
 }
+
+#ifdef UNIT_TEST
+static int read_file_content(const char *path, void *buf, size_t len)
+{
+	int fd = open(path, O_RDONLY);
+	int ret;
+
+	if (fd < 0)
+		return -1;
+	ret = read_all(fd, buf, len);
+	close(fd);
+	return ret;
+}
+
+TEST_CASE(recv_command)
+{
+	struct uftrace_opts opts = {};
+	struct epoll_event ev;
+	struct uftrace_file_header hdr = {
+		.magic = UFTRACE_MAGIC_STR,
+		.version = UFTRACE_FILE_VERSION,
+		.header_size = sizeof(hdr),
+		.feat_mask = TASK_SESSION,
+		.info_mask = 0x1234,
+		.max_stack = 1024,
+	};
+	struct uftrace_file_header recv_hdr;
+	char tdata[] = "trace-data";
+	char kdata[] = "kernel-data";
+	char pdata[] = "perf-data";
+	char mdata[] = "meta-data";
+	char idata[] = "info-data";
+	char buf[64];
+	int fds[2], efd, fd;
+
+	TEST_EQ(create_directory("recv-src-test"), 0);
+	fd = open("recv-src-test/meta.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	TEST_GE(fd, 0);
+	TEST_EQ(write_all(fd, mdata, sizeof(mdata)), 0);
+	close(fd);
+
+	TEST_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+	efd = epoll_create1(EPOLL_CLOEXEC);
+	TEST_GE(efd, 0);
+	epoll_add(efd, fds[1], EPOLLIN);
+
+	ev.events = EPOLLIN;
+	ev.data.fd = fds[1];
+
+	pr_dbg("send and receive dir name, trace, kernel, perf, metadata, and info\n");
+	send_trace_dir_name(fds[0], "recv-dst-test");
+	handle_client_sock(&ev, efd, &opts);
+
+	send_trace_data(fds[0], 1234, tdata, sizeof(tdata));
+	handle_client_sock(&ev, efd, &opts);
+
+	send_trace_kernel_data(fds[0], 0, kdata, sizeof(kdata));
+	handle_client_sock(&ev, efd, &opts);
+
+	send_trace_perf_data(fds[0], 1, pdata, sizeof(pdata));
+	handle_client_sock(&ev, efd, &opts);
+
+	send_trace_metadata(fds[0], "recv-src-test", "meta.txt");
+	handle_client_sock(&ev, efd, &opts);
+
+	send_trace_info(fds[0], &hdr, idata, sizeof(idata));
+	handle_client_sock(&ev, efd, &opts);
+
+	send_trace_end(fds[0]);
+	handle_client_sock(&ev, efd, &opts);
+	close(fds[0]);
+
+	pr_dbg("verify received files and contents\n");
+	TEST_EQ(read_file_content("recv-dst-test/1234.dat", buf, sizeof(tdata)), 0);
+	TEST_MEMEQ(buf, tdata, sizeof(tdata));
+
+	TEST_EQ(read_file_content("recv-dst-test/kernel-cpu0.dat", buf, sizeof(kdata)), 0);
+	TEST_MEMEQ(buf, kdata, sizeof(kdata));
+
+	TEST_EQ(read_file_content("recv-dst-test/perf-cpu1.dat", buf, sizeof(pdata)), 0);
+	TEST_MEMEQ(buf, pdata, sizeof(pdata));
+
+	TEST_EQ(read_file_content("recv-dst-test/meta.txt", buf, sizeof(mdata)), 0);
+	TEST_MEMEQ(buf, mdata, sizeof(mdata));
+
+	fd = open("recv-dst-test/info", O_RDONLY);
+	TEST_GE(fd, 0);
+	TEST_EQ(read_all(fd, &recv_hdr, sizeof(recv_hdr)), 0);
+	TEST_EQ(read_all(fd, buf, sizeof(idata)), 0);
+	close(fd);
+	TEST_EQ(recv_hdr.version, UFTRACE_FILE_VERSION);
+	TEST_EQ(recv_hdr.header_size, sizeof(recv_hdr));
+	TEST_EQ(recv_hdr.feat_mask, TASK_SESSION);
+	TEST_EQ(recv_hdr.info_mask, 0x1234);
+	TEST_EQ(recv_hdr.max_stack, 1024);
+	TEST_MEMEQ(buf, idata, sizeof(idata));
+
+	pr_dbg("check client disconnect handling\n");
+	TEST_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+	epoll_add(efd, fds[1], EPOLLIN);
+	ev.events = EPOLLHUP;
+	ev.data.fd = fds[1];
+	handle_client_sock(&ev, efd, &opts);
+	close(fds[0]);
+
+	close(efd);
+	remove_directory("recv-src-test");
+	remove_directory("recv-dst-test");
+	return TEST_OK;
+}
+#endif /* UNIT_TEST */
