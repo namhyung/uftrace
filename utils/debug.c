@@ -472,3 +472,190 @@ void print_diff_percent_point(double base, double pair)
 	pr_out("%s%+7.2f%%pt%s", sc, diff, ec);
 }
 #endif
+
+#ifdef UNIT_TEST
+TEST_CASE(debug_color)
+{
+	char *buf = NULL;
+	size_t len = 0;
+	FILE *fp;
+
+	pr_dbg("check setup_color with COLOR_ON and COLOR_OFF\n");
+	setup_color(COLOR_ON, NULL);
+	TEST_EQ(out_color, COLOR_ON);
+	TEST_EQ(log_color, COLOR_ON);
+	TEST_STREQ(color_reset, TERM_COLOR_RESET);
+
+	format_mode = FORMAT_HTML;
+	setup_color(COLOR_ON, NULL);
+	TEST_STREQ(color_reset, HTML_COLOR_RESET);
+	TEST_STREQ(color_bold, HTML_COLOR_BOLD);
+
+	setup_color(COLOR_OFF, NULL);
+	TEST_EQ(out_color, COLOR_OFF);
+	TEST_STREQ(color_reset, "");
+	TEST_STREQ(color_enum_or, "|");
+
+	pr_dbg("check setup_color with COLOR_AUTO and pager\n");
+	format_mode = FORMAT_NORMAL;
+	setenv("TERM", "dumb", 1);
+	setup_color(COLOR_AUTO, "sh");
+	TEST_EQ(out_color, COLOR_OFF);
+	setup_color(COLOR_AUTO, "/bin/sh");
+	TEST_EQ(out_color, COLOR_OFF);
+
+	pr_dbg("check pr_color, pr_warn, pr_dbg output\n");
+	fp = open_memstream(&buf, &len);
+	TEST_NE(fp, NULL);
+	outfp = logfp = fp;
+
+	setup_color(COLOR_ON, NULL);
+	__pr_color(COLOR_CODE_RED, "red");
+	__pr_color('?', "none");
+	__pr_warn("warn");
+	__pr_dbg("dbg");
+
+	format_mode = FORMAT_HTML;
+	setup_color(COLOR_ON, NULL);
+	__pr_color(COLOR_CODE_GREEN, "green");
+
+	setup_color(COLOR_OFF, NULL);
+	__pr_color(COLOR_CODE_BLUE, "plain");
+	__pr_out("out");
+
+	fclose(fp);
+	outfp = logfp = stdout;
+	format_mode = FORMAT_NORMAL;
+
+	TEST_NE(strstr(buf, TERM_COLOR_RED "red" TERM_COLOR_RESET), NULL);
+	TEST_NE(strstr(buf, HTML_COLOR_GREEN "green" HTML_COLOR_RESET), NULL);
+	TEST_NE(strstr(buf, TERM_COLOR_YELLOW "warn" TERM_COLOR_RESET), NULL);
+	TEST_NE(strstr(buf, TERM_COLOR_GRAY "dbg" TERM_COLOR_RESET), NULL);
+	TEST_NE(strstr(buf, "plainout"), NULL);
+
+	free(buf);
+	return TEST_OK;
+}
+
+TEST_CASE(debug_print_time)
+{
+	char *buf = NULL;
+	size_t len = 0;
+	FILE *fp;
+
+	pr_dbg("check print_time_unit across units and formats\n");
+	fp = open_memstream(&buf, &len);
+	TEST_NE(fp, NULL);
+	outfp = fp;
+
+	setup_color(COLOR_OFF, NULL);
+	print_time_unit(0);
+	pr_out("|");
+	print_time_unit(1234);
+	pr_out("|");
+	print_time_unit(1234567);
+	pr_out("|");
+	print_time_unit(1234567890ULL);
+	pr_out("|");
+	print_time_unit(125000000000ULL);
+	pr_out("|");
+	print_time_unit(100ULL * 24 * 60 * NSEC_PER_SEC);
+	pr_out("|");
+	print_time_unit(2000ULL * 24 * 60 * NSEC_PER_SEC);
+	pr_out("|");
+	print_timestamp(12345678901ULL);
+
+	setup_color(COLOR_ON, NULL);
+	pr_out("|");
+	print_time_unit(1234567);
+
+	format_mode = FORMAT_HTML;
+	setup_color(COLOR_ON, NULL);
+	pr_out("|");
+	print_time_unit(1234567);
+
+	fclose(fp);
+	outfp = stdout;
+	format_mode = FORMAT_NORMAL;
+
+	TEST_NE(strstr(buf,
+		       "          |  1.234 us|  1.234 ms|  1.234  s|  2.005  m|100.000  h|999.999  h|      12.345678901"),
+		NULL);
+	TEST_NE(strstr(buf, "1.234 " TERM_COLOR_GREEN "ms" TERM_COLOR_RESET), NULL);
+	TEST_NE(strstr(buf, "1.234 " HTML_COLOR_GREEN "ms" HTML_COLOR_RESET), NULL);
+
+	free(buf);
+	return TEST_OK;
+}
+
+TEST_CASE(debug_print_diff)
+{
+	char *buf = NULL;
+	size_t len = 0;
+	FILE *fp;
+
+	pr_dbg("check print_diff_* functions\n");
+	fp = open_memstream(&buf, &len);
+	TEST_NE(fp, NULL);
+	outfp = fp;
+
+	setup_color(COLOR_OFF, NULL);
+	print_diff_percent(0, 100);
+	print_diff_percent(100, 0);
+	print_diff_percent(100, 150);
+	print_diff_percent(100, 105);
+	print_diff_percent(100, 100);
+	print_diff_percent(100, 95);
+	print_diff_percent(100, 50);
+	print_diff_percent(1, 10000);
+
+	print_diff_time_unit(100, 100);
+	print_diff_time_unit(1000, 2000);
+	print_diff_time_unit(2000, 1000);
+
+	setup_color(COLOR_ON, NULL);
+	print_diff_time_unit(0, 200000);
+	print_diff_time_unit(0, 10000);
+	print_diff_time_unit(0, 1000);
+	print_diff_time_unit(200000, 0);
+	print_diff_time_unit(10000, 0);
+	print_diff_time_unit(1000, 0);
+
+	format_mode = FORMAT_HTML;
+	setup_color(COLOR_ON, NULL);
+	print_diff_time_unit(0, 200000);
+
+	format_mode = FORMAT_NORMAL;
+	setup_color(COLOR_OFF, NULL);
+	print_diff_count(10, 15);
+	print_diff_count(15, 10);
+	print_diff_count(10, 10);
+
+	print_diff_percent_point(10.0, 50.0);
+	print_diff_percent_point(10.0, 15.0);
+	print_diff_percent_point(10.0, 10.0);
+	print_diff_percent_point(15.0, 10.0);
+	print_diff_percent_point(50.0, 10.0);
+	print_diff_percent_point(0.0, 2000.0);
+	print_diff_percent_point(2000.0, 0.0);
+
+	fclose(fp);
+	outfp = stdout;
+
+	TEST_NE(strstr(buf, "N/A"), NULL);
+	TEST_NE(strstr(buf, "+50.00%"), NULL);
+	TEST_NE(strstr(buf, "+999.99%"), NULL);
+	TEST_NE(strstr(buf, "0 us"), NULL);
+	TEST_NE(strstr(buf, TERM_COLOR_RED "+200.000" TERM_COLOR_RESET), NULL);
+	TEST_NE(strstr(buf, HTML_COLOR_RED "+200.000" HTML_COLOR_RESET), NULL);
+	TEST_NE(strstr(buf, "+5"), NULL);
+	TEST_NE(strstr(buf, "-5"), NULL);
+	TEST_NE(strstr(buf, "+0"), NULL);
+	TEST_NE(strstr(buf, "+40.00%pt"), NULL);
+	TEST_NE(strstr(buf, "+999.99%pt"), NULL);
+	TEST_NE(strstr(buf, "-999.99%pt"), NULL);
+
+	free(buf);
+	return TEST_OK;
+}
+#endif /* UNIT_TEST */
