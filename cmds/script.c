@@ -235,3 +235,93 @@ out:
 
 	return ret;
 }
+
+#ifdef UNIT_TEST
+static int test_entry_cnt;
+static int test_exit_cnt;
+static int test_event_cnt;
+
+static int test_script_entry(struct script_context *sc_ctx)
+{
+	test_entry_cnt++;
+	return 0;
+}
+
+static int test_script_exit(struct script_context *sc_ctx)
+{
+	test_exit_cnt++;
+	return 0;
+}
+
+static int test_script_event(struct script_context *sc_ctx)
+{
+	test_event_cnt++;
+	return 0;
+}
+
+TEST_CASE(script_command)
+{
+	struct uftrace_opts opts = {
+		.dirname = "script-cmd-test",
+		.exename = read_exename(),
+		.max_stack = 10,
+		.depth = OPT_DEPTH_DEFAULT,
+		.libcall = true,
+	};
+	struct uftrace_data handle;
+	struct uftrace_task_reader *task;
+	struct uftrace_record ev_rec = {
+		.type = UFTRACE_EVENT,
+		.time = 250,
+		.addr = EVENT_ID_USER,
+		.depth = 0,
+	};
+	char ev_data[] = "hello";
+	char *argv[] = { "test" };
+	FILE *dev_null;
+
+	TEST_EQ(prepare_test_data(&opts, &handle), 0);
+
+	script_uftrace_entry = test_script_entry;
+	script_uftrace_exit = test_script_exit;
+	script_uftrace_event = test_script_event;
+
+	pr_dbg("run script callbacks for recorded rstacks\n");
+	while (read_rstack(&handle, &task) == 0) {
+		if (!fstack_check_opts(task, &opts))
+			continue;
+		TEST_EQ(run_script_for_rstack(&handle, task, &opts), 0);
+	}
+	TEST_EQ(test_entry_cnt, 6);
+	TEST_EQ(test_exit_cnt, 6);
+
+	pr_dbg("run script callback for event and lost records\n");
+	task = &handle.tasks[0];
+	task->rstack = &ev_rec;
+	task->args.data = ev_data;
+	task->args.len = sizeof(ev_data);
+	TEST_EQ(run_script_for_rstack(&handle, task, &opts), 0);
+	TEST_EQ(test_event_cnt, 1);
+	task->args.data = NULL;
+	task->args.len = 0;
+
+	ev_rec.type = UFTRACE_LOST;
+	TEST_EQ(run_script_for_rstack(&handle, task, &opts), 0);
+
+	pr_dbg("check command_script error paths\n");
+	TEST_EQ(command_script(1, argv, &opts), -1);
+
+	dev_null = fopen("/dev/null", "w");
+	TEST_NE(dev_null, NULL);
+	logfp = dev_null;
+	opts.script_file = "nonexistent.py";
+	opts.dirname = "nonexistent-script-dir";
+	TEST_EQ(command_script(1, argv, &opts), -1);
+	logfp = stdout;
+	fclose(dev_null);
+	opts.dirname = "script-cmd-test";
+
+	release_test_data(&opts, &handle);
+	return TEST_OK;
+}
+#endif /* UNIT_TEST */
