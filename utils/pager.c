@@ -114,3 +114,52 @@ void start_pager(char *pager)
 
 	atexit(wait_for_pager);
 }
+
+#ifdef UNIT_TEST
+#include "utils/utils.h"
+
+TEST_CASE(utils_pager)
+{
+	int fds[2];
+	pid_t pid;
+	int status;
+	char buf[32] = {};
+	ssize_t n;
+
+	pr_dbg("check no-op pager calls\n");
+	start_pager(NULL);
+	wait_for_pager();
+
+	pr_dbg("check start_pager and wait_for_pager via pipe\n");
+	TEST_EQ(pipe(fds), 0);
+	fflush(NULL);
+
+	pid = fork();
+	TEST_GE(pid, 0);
+	if (pid == 0) {
+		dup2(fds[1], STDOUT_FILENO);
+		close(fds[0]);
+		close(fds[1]);
+
+		if (setup_pager() != NULL)
+			exit(1);
+
+		start_pager("cat");
+		printf("hello pager\n");
+		wait_for_pager();
+		exit(0);
+	}
+
+	close(fds[1]);
+	n = read_all(fds[0], buf, 12);
+	close(fds[0]);
+
+	TEST_EQ(waitpid(pid, &status, 0), pid);
+	TEST_EQ(WIFEXITED(status), true);
+	TEST_EQ(WEXITSTATUS(status), 0);
+	TEST_EQ(n, 0);
+	TEST_STREQ(buf, "hello pager\n");
+
+	return TEST_OK;
+}
+#endif /* UNIT_TEST */
