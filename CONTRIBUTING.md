@@ -20,15 +20,20 @@ with the help of [pre-commit](https://pre-commit.com) and
 our source code has a consistent coding style at all times.
 
 You need to install pre-commit package but please note that python version 3.7
-or higher is required.  The installation can be done as follows.
+or higher is required.  The commit-msg hook also requires Node.js 18 or newer
+for commitlint.  The installation can be done as follows.
 
     $ python3 -m pip install pre-commit
 
-Then you can simply install a pre-commit hook inside the uftrace source
-directory as follows.
+Then you can install the pre-commit and commit-msg hooks inside the uftrace
+source directory as follows.
 
-    $ pre-commit install
+    $ pre-commit install --hook-type pre-commit --hook-type commit-msg
     pre-commit installed at .git/hooks/pre-commit
+    pre-commit installed at .git/hooks/commit-msg
+
+If you have already installed the pre-commit hook, please run the command above
+again to install the commit-msg hook.
 
 After pre-commit installation, coding style check is done automatically
 whenever you try to create a commit as follows.
@@ -62,6 +67,21 @@ Include subject word in message header
 Although uftrace has a small codebase, I believe it's a good convention
 to prefix your subject line with colon.  This lets me and other
 developers more easily distinguish patches from other subject.
+
+The first line of a commit message should have the following form.
+
+    <subject>: <description>
+
+The subject is a lowercase subsystem or component name.  It may contain
+a slash for a sub-component, such as `doc/ko` or `arch/riscv64`.
+There is no fixed list of subjects; use the name of the component or
+documentation area you are changing.  The description should be written
+in the imperative mood, start with an uppercase letter, and not end with
+a period.  Keep the first line within 72 characters.  If a commit needs
+more explanation, separate the body from the first line with a blank line.
+
+The format is checked by [commitlint](https://commitlint.js.org/) in the
+commit-msg pre-commit hook.  Merge commits are ignored.
 
     $ git log --oneline --graph
     *   fef4226 Merge branch 'misc-fix'
