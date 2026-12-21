@@ -2202,4 +2202,86 @@ TEST_CASE(dump_command5)
 	release_test_data(&opts, &handle);
 	return TEST_OK;
 }
+
+TEST_CASE(dump_raw_debug)
+{
+	struct uftrace_opts opts = {
+		.dirname = "dump-debug-test",
+		.exename = read_exename(),
+		.max_stack = 10,
+		.depth = OPT_DEPTH_DEFAULT,
+	};
+	struct uftrace_data handle;
+	struct uftrace_raw_dump dump = {
+		.ops = {
+			.header = dump_raw_header,
+			.task_start = dump_raw_task_start,
+			.task_rstack = dump_raw_task_rstack,
+		},
+	};
+	struct uftrace_msg msg = { .magic = UFTRACE_MSG_MAGIC };
+	struct uftrace_msg_task tmsg = { .time = 1000, .pid = 10, .tid = 10 };
+	struct uftrace_msg_sess smsg = {
+		.task = { .time = 1000, .pid = 10, .tid = 10 },
+		.namelen = 8,
+	};
+	char exename[8] = "testbin";
+	char task_path[64];
+	unsigned char hex_sample[10] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+	uint64_t ofs = 0;
+	int saved_debug = debug;
+	FILE *saved_outfp, *fp;
+	char *buf = NULL;
+	size_t len = 0;
+
+	memcpy(smsg.sid, "0123456789abcdef", sizeof(smsg.sid));
+	TEST_EQ(prepare_test_data(&opts, &handle), 0);
+
+	saved_outfp = outfp;
+	fp = open_memstream(&buf, &len);
+	TEST_NE(fp, NULL);
+	outfp = fp;
+
+	pr_dbg("dump raw file in debug mode with task.txt and hex output\n");
+	debug = 1;
+	do_dump_file(&dump.ops, &opts, &handle);
+	pr_hex(&ofs, hex_sample, sizeof(hex_sample));
+
+	pr_dbg("dump legacy binary task file\n");
+	snprintf(task_path, sizeof(task_path), "%s/task", opts.dirname);
+	fp = fopen(task_path, "w");
+	TEST_NE(fp, NULL);
+	msg.type = UFTRACE_MSG_TASK_START;
+	msg.len = sizeof(tmsg);
+	fwrite(&msg, sizeof(msg), 1, fp);
+	fwrite(&tmsg, sizeof(tmsg), 1, fp);
+	msg.type = UFTRACE_MSG_FORK_END;
+	tmsg.tid = 20;
+	fwrite(&msg, sizeof(msg), 1, fp);
+	fwrite(&tmsg, sizeof(tmsg), 1, fp);
+	msg.type = UFTRACE_MSG_SESSION;
+	msg.len = sizeof(smsg) + sizeof(exename);
+	fwrite(&msg, sizeof(msg), 1, fp);
+	fwrite(&smsg, sizeof(smsg), 1, fp);
+	fwrite(exename, sizeof(exename), 1, fp);
+	fclose(fp);
+
+	TEST_EQ(pr_task(&opts), 0);
+
+	debug = saved_debug;
+	fclose(outfp);
+	outfp = saved_outfp;
+
+	TEST_EQ(match_regex(buf, "^2 tasks found$"), true);
+	TEST_EQ(match_regex(buf, "session of task 10: test-session-id "), true);
+	TEST_EQ(match_regex(buf, "task tid 10 \\(pid 10\\)$"), true);
+	TEST_EQ(match_regex(buf, "fork pid 20 \\(ppid 10\\)$"), true);
+	TEST_EQ(match_regex(buf, "<0000000000000000>: [0-9a-f]{2} "), true);
+	TEST_EQ(match_regex(buf, "session of task 10: 0123456789abcdef \\(testbin\\)$"), true);
+	TEST_EQ(ofs, sizeof(hex_sample));
+
+	free(buf);
+	release_test_data(&opts, &handle);
+	return TEST_OK;
+}
 #endif /* UNIT_TEST */
