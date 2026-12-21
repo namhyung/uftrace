@@ -435,15 +435,10 @@ static void patch_code(struct mcount_dynamic_info *mdi, struct mcount_disasm_inf
 {
 	void *origin_code_addr;
 	unsigned char call_insn[] = { 0xe8, 0x00, 0x00, 0x00, 0x00 };
-	uint32_t target_addr = get_target_addr(mdi, info->addr);
+	uint32_t target_addr = get_target_addr(mdi, info->addr + info->orig_offset);
 
 	/* patch address */
-	origin_code_addr = (void *)info->addr;
-
-	if (info->has_intel_cet) {
-		origin_code_addr += ENDBR_INSN_SIZE;
-		target_addr = get_target_addr(mdi, info->addr + ENDBR_INSN_SIZE);
-	}
+	origin_code_addr = (void *)(info->addr + info->orig_offset);
 
 	/* build the instrumentation instruction */
 	memcpy(&call_insn[1], &target_addr, CALL_INSN_SIZE - 1);
@@ -509,11 +504,8 @@ static int patch_normal_func(struct mcount_dynamic_info *mdi, struct uftrace_sym
 	 *  | [Return   address] |
 	 *  ----------------------
 	 */
-	jmp_target = info.addr + info.orig_size;
-	if (info.has_intel_cet) {
-		jmp_target += ENDBR_INSN_SIZE;
-		call_offset += ENDBR_INSN_SIZE;
-	}
+	jmp_target = info.addr + info.orig_offset + info.orig_size;
+	call_offset += info.orig_offset;
 
 	memcpy(jmp_insn + CET_JMP_INSN_SIZE, &jmp_target, sizeof(jmp_target));
 

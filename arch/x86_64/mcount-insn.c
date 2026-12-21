@@ -589,7 +589,7 @@ int disasm_check_insns(struct mcount_disasm_engine *disasm, struct mcount_dynami
 	int status;
 	cs_insn *insn = NULL;
 	uint32_t count, i, size;
-	uint8_t endbr64[] = { 0xf3, 0x0f, 0x1e, 0xfa };
+	uint8_t endbr64[ENDBR_INSN_SIZE] = { 0xf3, 0x0f, 0x1e, 0xfa };
 	struct dynamic_bad_symbol *badsym;
 	unsigned long addr = info->addr;
 
@@ -616,7 +616,7 @@ int disasm_check_insns(struct mcount_disasm_engine *disasm, struct mcount_dynami
 		if (size <= CALL_INSN_SIZE)
 			return INSTRUMENT_SKIPPED;
 
-		info->has_intel_cet = true;
+		info->orig_offset = ENDBR_INSN_SIZE;
 	}
 
 	count = cs_disasm(disasm->engine, (void *)addr, size, addr, 0, &insn);
