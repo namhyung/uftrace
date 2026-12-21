@@ -1994,7 +1994,7 @@ TEST_CASE(dump_command2)
 		.depth = OPT_DEPTH_DEFAULT,
 	};
 	struct uftrace_data handle;
-	struct uftrace_raw_dump dump = {
+	struct uftrace_chrome_dump dump = {
 		.ops = {
 			.header         = dump_chrome_header,
 			.task_rstack    = dump_chrome_task_rstack,
@@ -2002,6 +2002,7 @@ TEST_CASE(dump_command2)
 			.perf_event     = dump_chrome_perf_event,
 			.footer         = dump_chrome_footer,
 		},
+		.opts = &opts,
 	};
 
 	TEST_EQ(prepare_test_data(&opts, &handle), 0);
