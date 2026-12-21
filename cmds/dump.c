@@ -2427,4 +2427,85 @@ TEST_CASE(dump_raw_args)
 	release_test_data(&opts, &handle);
 	return TEST_OK;
 }
+
+TEST_CASE(dump_chrome_range)
+{
+	struct uftrace_opts opts = {
+		.dirname = "dump-range-test",
+		.exename = read_exename(),
+		.max_stack = 10,
+		.depth = OPT_DEPTH_DEFAULT,
+		.range = {
+			.start = 203,
+			.stop = 206,
+		},
+	};
+	struct uftrace_data handle;
+	struct uftrace_chrome_dump dump = {
+		.ops = {
+			.header = dump_chrome_header,
+			.task_rstack = dump_chrome_task_rstack,
+			.kernel_func = dump_chrome_kernel_rstack,
+			.perf_event = dump_chrome_perf_event,
+			.footer = dump_chrome_footer,
+		},
+		.opts = &opts,
+	};
+	struct uftrace_record rec = {
+		.time = 204,
+		.type = UFTRACE_ENTRY,
+		.magic = RECORD_MAGIC,
+	};
+	struct uftrace_task_reader *task;
+	FILE *saved_outfp, *fp, *dev_null;
+	char *buf = NULL;
+	size_t len = 0;
+
+	TEST_EQ(prepare_test_data(&opts, &handle), 0);
+
+	free(handle.info.utc_offset);
+	handle.info.utc_offset = xstrdup("1");
+
+	saved_outfp = outfp;
+	fp = open_memstream(&buf, &len);
+	TEST_NE(fp, NULL);
+	outfp = fp;
+
+	pr_dbg("dump chrome replay within time range and utc offset\n");
+	do_dump_replay(&dump.ops, &opts, &handle);
+
+	pr_dbg("check chrome JSON escape, lost counter, and inverted time\n");
+	task = &handle.tasks[0];
+	task->rstack = &rec;
+	dump_chrome_task_rstack(&dump.ops, task, "fn\"a\\b");
+
+	rec.type = UFTRACE_LOST;
+	dump_chrome_task_rstack(&dump.ops, task, "lost");
+	TEST_EQ(dump.lost_event_cnt, 1);
+
+	dev_null = fopen("/dev/null", "w");
+	TEST_NE(dev_null, NULL);
+	logfp = dev_null;
+	dump_chrome_footer(&dump.ops, &handle, &opts);
+	logfp = stdout;
+	fclose(dev_null);
+
+	dump_raw_inverted_time(&dump.ops, task);
+
+	fclose(fp);
+	outfp = saved_outfp;
+
+	/* synthetic entry emitted at range_start (203) + utc_offset (1s) = 1000000.203 us */
+	TEST_EQ(match_regex(buf, "^\\{\"ts\":1000000\\.203,\"ph\":\"B\",\"pid\":10,\"name\":"),
+		true);
+	/* remaining active stack closed at last_time (206) + utc_offset (1s) */
+	TEST_EQ(match_regex(buf, "^\\{\"ts\":1000000\\.206,\"ph\":\"E\",\"pid\":10,\"name\":"),
+		true);
+	TEST_EQ(match_regex(buf, "\"name\":\"fn\\\\\"a\\\\\\\\b\""), true);
+	TEST_EQ(match_regex(buf, "inverted time - data seems broken"), true);
+
+	free(buf);
+	release_test_data(&opts, &handle);
+	return TEST_OK;
+}
 #endif /* UNIT_TEST */
