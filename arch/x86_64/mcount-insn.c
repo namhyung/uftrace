@@ -11,14 +11,6 @@
 #include <capstone/capstone.h>
 #include <capstone/platform.h>
 
-struct disasm_check_data {
-	uintptr_t addr;
-	uint32_t func_size;
-	uint32_t patch_size;
-	uint32_t copy_size;
-	uint32_t size;
-};
-
 void mcount_disasm_init(struct mcount_disasm_engine *disasm)
 {
 	if (cs_open(CS_ARCH_X86, CS_MODE_64, &disasm->engine) != CS_ERR_OK) {
@@ -529,13 +521,11 @@ static bool check_unsupported(struct mcount_disasm_engine *disasm, cs_insn *insn
 	int i;
 	cs_x86 *x86;
 	cs_detail *detail = insn->detail;
-	unsigned long target;
+	unsigned long target, prolog_end;
 	bool jump = false;
 
 	if (detail == NULL)
 		return false;
-
-	detail = insn->detail;
 
 	/* assume there's no call into the middle of function */
 	for (i = 0; i < detail->groups_count; i++) {
@@ -545,6 +535,8 @@ static bool check_unsupported(struct mcount_disasm_engine *disasm, cs_insn *insn
 
 	if (!jump)
 		return true;
+
+	prolog_end = info->addr + info->orig_offset + info->orig_size;
 
 	x86 = &insn->detail->x86;
 	for (i = 0; i < x86->op_count; i++) {
@@ -556,7 +548,7 @@ static bool check_unsupported(struct mcount_disasm_engine *disasm, cs_insn *insn
 			target = op->imm;
 
 			/* disallow (back) jump to the prologue */
-			if (info->addr < target && target < info->addr + info->orig_size) {
+			if (info->addr < target && target < prolog_end) {
 				pr_dbg4("jump to prologue: addr=%lx, target=%lx\n",
 					insn->address - mdi->map->start, target - mdi->map->start);
 				return false;
@@ -609,7 +601,7 @@ int disasm_check_insns(struct mcount_disasm_engine *disasm, struct mcount_dynami
 		return INSTRUMENT_SKIPPED;
 
 	size = info->sym->size;
-	if (!memcmp((void *)info->addr, endbr64, sizeof(endbr64))) {
+	if (size >= sizeof(endbr64) && !memcmp((void *)info->addr, endbr64, sizeof(endbr64))) {
 		addr += sizeof(endbr64);
 		size -= sizeof(endbr64);
 
@@ -646,6 +638,11 @@ int disasm_check_insns(struct mcount_disasm_engine *disasm, struct mcount_dynami
 
 		if (info->orig_size >= CALL_INSN_SIZE)
 			break;
+	}
+
+	if (info->orig_size < CALL_INSN_SIZE) {
+		status = INSTRUMENT_FAILED;
+		goto out;
 	}
 
 	while (++i < count) {
@@ -1186,6 +1183,81 @@ TEST_CASE(dynamic_x86_handle_mov_load)
 	TEST_EQ(x86->operands[1].mem.disp, 0);
 
 	cs_free(insn, count);
+
+	mcount_disasm_finish(&disasm);
+
+	return TEST_OK;
+}
+
+TEST_CASE(dynamic_x86_cet_back_jump)
+{
+	/*
+	 *  0: f3 0f 1e fa    endbr64
+	 *  4: 53             push   %rbx
+	 *  5: 48 89 fb       mov    %rdi, %rbx
+	 *  8: 48 89 df       mov    %rbx, %rdi   (patched prologue is [+4, +11))
+	 *  b: 48 83 c3 04    add    $0x4, %rbx
+	 *  f: eb XX          jmp    <target>     (next IP = 0x11)
+	 * 11: 5b             pop    %rbx
+	 * 12: c3             ret
+	 */
+	uint8_t code[] = {
+		0xf3, 0x0f, 0x1e, 0xfa, 0x53, 0x48, 0x89, 0xfb, 0x48, 0x89,
+		0xdf, 0x48, 0x83, 0xc3, 0x04, 0xeb, 0xf7, 0x5b, 0xc3,
+	};
+	struct uftrace_symbol sym = {
+		.name = "foo",
+		.addr = 0,
+		.size = sizeof(code),
+	};
+	struct uftrace_module mod = {
+		.symtab = {
+			.sym = &sym,
+			.nr_sym = 1,
+		},
+	};
+	struct uftrace_mmap map = {
+		.start = (unsigned long)code,
+		.mod = &mod,
+	};
+	struct mcount_dynamic_info mdi = {
+		.map = &map,
+	};
+	struct mcount_disasm_engine disasm;
+	struct mcount_disasm_info info;
+
+	INIT_LIST_HEAD(&mdi.bad_syms);
+	mcount_disasm_init(&disasm);
+
+	/* 1. back jump to +0x8 (inside patched prologue [+4, +11)) -> must fail */
+	memset(&info, 0, sizeof(info));
+	info.sym = &sym;
+	info.addr = (unsigned long)code;
+	code[16] = (uint8_t)(0x8 - 0x11);
+	TEST_EQ(disasm_check_insns(&disasm, &mdi, &info), INSTRUMENT_FAILED);
+	TEST_EQ(info.orig_offset, ENDBR_INSN_SIZE);
+	TEST_EQ(info.orig_size, 7);
+
+	/* 2. back jump to +0x4 (start of patched call) -> must fail */
+	memset(&info, 0, sizeof(info));
+	info.sym = &sym;
+	info.addr = (unsigned long)code;
+	code[16] = (uint8_t)(0x4 - 0x11);
+	TEST_EQ(disasm_check_insns(&disasm, &mdi, &info), INSTRUMENT_FAILED);
+
+	/* 3. back jump to +0xb (right after patched prologue) -> allowed */
+	memset(&info, 0, sizeof(info));
+	info.sym = &sym;
+	info.addr = (unsigned long)code;
+	code[16] = (uint8_t)(0xb - 0x11);
+	TEST_EQ(disasm_check_insns(&disasm, &mdi, &info), INSTRUMENT_SUCCESS);
+
+	/* 4. back jump to +0x0 (self tail-call at endbr64) -> allowed */
+	memset(&info, 0, sizeof(info));
+	info.sym = &sym;
+	info.addr = (unsigned long)code;
+	code[16] = (uint8_t)(0x0 - 0x11);
+	TEST_EQ(disasm_check_insns(&disasm, &mdi, &info), INSTRUMENT_SUCCESS);
 
 	mcount_disasm_finish(&disasm);
 
