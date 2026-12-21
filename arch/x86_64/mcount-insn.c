@@ -89,6 +89,7 @@ static int handle_rel_jmp(cs_insn *insn, uint8_t insns[], struct mcount_dynamic_
 {
 	cs_x86 *x86 = &insn->detail->x86;
 	uint8_t relocated_insn[ARCH_TRAMPOLINE_SIZE] = {
+		0x3e,
 		0xff,
 		0x25,
 	};
@@ -117,8 +118,8 @@ static int handle_rel_jmp(cs_insn *insn, uint8_t insns[], struct mcount_dynamic_
 		if (strcmp(insn->mnemonic, "jmp") != 0)
 			goto out;
 
-		memcpy(insns, relocated_insn, JMP_INSN_SIZE);
-		memcpy(insns + JMP_INSN_SIZE, &target, sizeof(target));
+		memcpy(insns, relocated_insn, CET_JMP_INSN_SIZE);
+		memcpy(insns + CET_JMP_INSN_SIZE, &target, sizeof(target));
 
 		info->modified = true;
 		/*
@@ -128,7 +129,7 @@ static int handle_rel_jmp(cs_insn *insn, uint8_t insns[], struct mcount_dynamic_
 		if (info->orig_size + insn->size >= JMP32_INSN_SIZE)
 			info->has_jump = true;
 
-		return JMP_INSN_SIZE + sizeof(target);
+		return CET_JMP_INSN_SIZE + sizeof(target);
 	}
 	/* Jump relative 8 if condition is met (except JCXZ, JECXZ and JRCXZ) */
 	else if ((opcode & 0xF0) == 0x70) {
@@ -180,7 +181,7 @@ out:
  *  this function manipulate the instruction like below,
  *    CALL <target>
  *  to this.
- *    PUSH <PC>+6  (return address : 6 = sizeof JMP)
+ *    PUSH <PC>+7  (return address : 7 = sizeof JMP with NOTRACK prefix)
  *    JMP  <PC>+8  (target address : 8 = sizeof RETURN-ADDR)
  *    <RETURN-ADDR>
  *    <TARGET-ADDR>
@@ -192,9 +193,10 @@ static int handle_call(cs_insn *insn, uint8_t insns[], struct mcount_disasm_info
 	uint8_t push[6] = {
 		0xff,
 		0x35,
-		0x06,
+		CET_JMP_INSN_SIZE,
 	};
-	uint8_t jump[6] = {
+	uint8_t jump[CET_JMP_INSN_SIZE] = {
+		0x3e,
 		0xff,
 		0x25,
 		0x08,
@@ -209,9 +211,9 @@ static int handle_call(cs_insn *insn, uint8_t insns[], struct mcount_disasm_info
 	ret_addr = insn->address + insn->size;
 
 	memcpy(&insns[0], push, sizeof(push));
-	memcpy(&insns[6], jump, sizeof(jump));
-	memcpy(&insns[12], &ret_addr, sizeof(ret_addr));
-	memcpy(&insns[20], &target, sizeof(target));
+	memcpy(&insns[sizeof(push)], jump, sizeof(jump));
+	memcpy(&insns[sizeof(push) + sizeof(jump)], &ret_addr, sizeof(ret_addr));
+	memcpy(&insns[sizeof(push) + sizeof(jump) + sizeof(ret_addr)], &target, sizeof(target));
 
 	info->modified = true;
 	info->has_jump = true;
@@ -775,12 +777,12 @@ TEST_CASE(dynamic_x86_handle_call)
 
 	pr_dbg("handling CALL instruction\n");
 	new_size = handle_call(insn, new_insns, &info);
-	TEST_EQ(new_size, 28);
+	TEST_EQ(new_size, 29);
 
 	cs_free(insn, count);
 
 	pr_dbg("checking modified instruction\n");
-	count = cs_disasm(disasm.engine, new_insns, 12 /* actual insn size */, CODEPAGE_BASE, 0,
+	count = cs_disasm(disasm.engine, new_insns, 13 /* actual insn size */, CODEPAGE_BASE, 0,
 			  &insn);
 	TEST_EQ(count, 2);
 
@@ -790,20 +792,21 @@ TEST_CASE(dynamic_x86_handle_call)
 	TEST_EQ(x86->op_count, 1);
 	TEST_EQ(x86->operands[0].type, X86_OP_MEM);
 	TEST_EQ(x86->operands[0].mem.base, X86_REG_RIP);
-	TEST_EQ(x86->operands[0].mem.disp, 6);
+	TEST_EQ(x86->operands[0].mem.disp, 7);
 
-	memcpy(&target, &new_insns[12], sizeof(target));
+	memcpy(&target, &new_insns[13], sizeof(target));
 	TEST_EQ(target, info.addr + CALL_INSN_SIZE);
 
 	TEST_EQ(insn[1].id, X86_INS_JMP);
 	TEST_EQ(insn[1].address, CODEPAGE_BASE + 6);
-	x86 = &insn[0].detail->x86;
+	TEST_EQ(insn[1].bytes[0], 0x3e);
+	x86 = &insn[1].detail->x86;
 	TEST_EQ(x86->op_count, 1);
 	TEST_EQ(x86->operands[0].type, X86_OP_MEM);
 	TEST_EQ(x86->operands[0].mem.base, X86_REG_RIP);
-	TEST_EQ(x86->operands[0].mem.disp, 6);
+	TEST_EQ(x86->operands[0].mem.disp, 8);
 
-	memcpy(&target, &new_insns[20], sizeof(target));
+	memcpy(&target, &new_insns[21], sizeof(target));
 	TEST_EQ(target, ORIGINAL_BASE + sym2.addr);
 
 	cs_free(insn, count);
@@ -856,23 +859,24 @@ TEST_CASE(dynamic_x86_handle_jmp)
 
 	pr_dbg("handling JMP instruction\n");
 	new_size = handle_rel_jmp(insn, new_insns, NULL, &info);
-	TEST_EQ(new_size, 14);
+	TEST_EQ(new_size, 15);
 
 	cs_free(insn, count);
 
 	pr_dbg("checking modified instruction\n");
-	count = cs_disasm(disasm.engine, new_insns, JMP_INSN_SIZE, CODEPAGE_BASE, 0, &insn);
+	count = cs_disasm(disasm.engine, new_insns, CET_JMP_INSN_SIZE, CODEPAGE_BASE, 0, &insn);
 	TEST_EQ(count, 1);
 
 	TEST_EQ(insn->id, X86_INS_JMP);
 	TEST_EQ(insn->address, CODEPAGE_BASE);
+	TEST_EQ(insn->bytes[0], 0x3e);
 	x86 = &insn->detail->x86;
 	TEST_EQ(x86->op_count, 1);
 	TEST_EQ(x86->operands[0].type, X86_OP_MEM);
 	TEST_EQ(x86->operands[0].mem.base, X86_REG_RIP);
 	TEST_EQ(x86->operands[0].mem.disp, 0);
 
-	memcpy(&target, &new_insns[6], sizeof(target));
+	memcpy(&target, &new_insns[CET_JMP_INSN_SIZE], sizeof(target));
 	TEST_EQ(target, info.addr + 0x10);
 
 	cs_free(insn, count);
@@ -891,23 +895,24 @@ TEST_CASE(dynamic_x86_handle_jmp)
 
 	pr_dbg("handling JMP instruction\n");
 	new_size = handle_rel_jmp(insn, new_insns, NULL, &info);
-	TEST_EQ(new_size, 14);
+	TEST_EQ(new_size, 15);
 
 	cs_free(insn, count);
 
 	pr_dbg("checking modified instruction\n");
-	count = cs_disasm(disasm.engine, new_insns, JMP_INSN_SIZE, CODEPAGE_BASE, 0, &insn);
+	count = cs_disasm(disasm.engine, new_insns, CET_JMP_INSN_SIZE, CODEPAGE_BASE, 0, &insn);
 	TEST_EQ(count, 1);
 
 	TEST_EQ(insn->id, X86_INS_JMP);
 	TEST_EQ(insn->address, CODEPAGE_BASE);
+	TEST_EQ(insn->bytes[0], 0x3e);
 	x86 = &insn->detail->x86;
 	TEST_EQ(x86->op_count, 1);
 	TEST_EQ(x86->operands[0].type, X86_OP_MEM);
 	TEST_EQ(x86->operands[0].mem.base, X86_REG_RIP);
 	TEST_EQ(x86->operands[0].mem.disp, 0);
 
-	memcpy(&target, &new_insns[6], sizeof(target));
+	memcpy(&target, &new_insns[CET_JMP_INSN_SIZE], sizeof(target));
 	TEST_EQ(target, info.addr + 0x10);
 
 	cs_free(insn, count);
