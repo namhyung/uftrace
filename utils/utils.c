@@ -1445,4 +1445,83 @@ TEST_CASE(utils_make_cpumask_str)
 	return TEST_OK;
 }
 
+TEST_CASE(utils_misc)
+{
+	char s1[] = "  hello";
+	char s2[] = "world  ";
+	char buf[64] = {};
+	char uid_str[16], gid_str[16];
+	struct strv strv = STRV_INIT;
+	FILE *dev_null;
+	int fd;
+
+	pr_dbg("check string trim and strv_replace\n");
+	TEST_STREQ(str_ltrim(s1), "hello");
+	TEST_STREQ(str_rtrim(s2), "world");
+
+	strv_append(&strv, "one");
+	strv_append(&strv, "two");
+	strv_replace(&strv, 1, "TWO");
+	TEST_STREQ(strv.p[1], "TWO");
+	strv_free(&strv);
+
+	pr_dbg("check setup_clock_id and uftrace_strerror\n");
+	setup_clock_id("mono_raw");
+	TEST_EQ(clock_source, CLOCK_MONOTONIC_RAW);
+	setup_clock_id("boot");
+	TEST_EQ(clock_source, CLOCK_BOOTTIME);
+	setup_clock_id("realtime");
+	TEST_EQ(clock_source, CLOCK_REALTIME);
+	setup_clock_id("unknown");
+	TEST_EQ(clock_source, CLOCK_REALTIME);
+	setup_clock_id("mono");
+	TEST_EQ(clock_source, CLOCK_MONOTONIC);
+
+	TEST_NE(uftrace_strerror(ENOENT, buf, sizeof(buf)), NULL);
+
+	pr_dbg("check copy_file, pread_all, and chown_directory\n");
+	TEST_EQ(create_directory("utils-misc-test"), 0);
+	fd = open("utils-misc-test/src.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	TEST_GE(fd, 0);
+	TEST_EQ(write_all(fd, "0123456789", 10), 0);
+	close(fd);
+
+	TEST_EQ(copy_file("utils-misc-test/src.txt", "utils-misc-test/dst.txt"), 0);
+	fd = open("utils-misc-test/dst.txt", O_RDONLY);
+	TEST_GE(fd, 0);
+	memset(buf, 0, sizeof(buf));
+	TEST_EQ(pread_all(fd, buf, 4, 3), 0);
+	TEST_STREQ(buf, "3456");
+	close(fd);
+
+	dev_null = fopen("/dev/null", "w");
+	TEST_NE(dev_null, NULL);
+	logfp = dev_null;
+	TEST_EQ(copy_file("utils-misc-test/missing", "utils-misc-test/dst2.txt"), -1);
+	logfp = stdout;
+	fclose(dev_null);
+
+	unsetenv("SUDO_UID");
+	unsetenv("SUDO_GID");
+	TEST_EQ(chown_directory("utils-misc-test"), 0);
+	snprintf(uid_str, sizeof(uid_str), "%d", (int)getuid());
+	snprintf(gid_str, sizeof(gid_str), "%d", (int)getgid());
+	setenv("SUDO_UID", uid_str, 1);
+	setenv("SUDO_GID", gid_str, 1);
+	TEST_EQ(chown_directory("utils-misc-test"), 0);
+	unsetenv("SUDO_UID");
+	unsetenv("SUDO_GID");
+
+	TEST_EQ(remove_directory("utils-misc-test"), 0);
+
+	pr_dbg("check setup_signal\n");
+	setup_signal();
+	uftrace_done = false;
+	TEST_EQ(raise(SIGTERM), 0);
+	TEST_EQ(uftrace_done, true);
+	uftrace_done = false;
+
+	return TEST_OK;
+}
+
 #endif /* UNIT_TEST */

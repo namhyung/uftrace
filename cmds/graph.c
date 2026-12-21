@@ -1187,4 +1187,74 @@ TEST_CASE(graph_command)
 	release_test_data(&opts, &handle);
 	return TEST_OK;
 }
+
+TEST_CASE(graph_command2)
+{
+	struct uftrace_opts opts = {
+		.dirname = "graph-task-test",
+		.exename = read_exename(),
+		.max_stack = 10,
+		.depth = OPT_DEPTH_DEFAULT,
+		.show_task = true,
+	};
+	struct uftrace_data handle;
+
+	TEST_EQ(prepare_test_data(&opts, &handle), 0);
+
+	pr_dbg("build and print task graph\n");
+	graph_build_task(&opts, &handle);
+	TEST_EQ(graph_print_task(&handle, &opts), 1);
+
+	release_test_data(&opts, &handle);
+	return TEST_OK;
+}
+
+TEST_CASE(graph_command3)
+{
+	struct uftrace_opts opts = {
+		.dirname = "graph-field-test",
+		.exename = read_exename(),
+		.max_stack = 10,
+		.depth = 3,
+		.fields =
+			"total,self,addr,total-avg,self-avg,total-min,total-max,self-min,self-max",
+	};
+	struct uftrace_data handle;
+	struct session_graph *graph;
+	struct graph_backtrace *bt, *btmp;
+	int ret = 0;
+
+	full_graph = true;
+	TEST_EQ(prepare_test_data(&opts, &handle), 0);
+
+	pr_dbg("synthesize depth trigger and print graph with all fields\n");
+	synthesize_depth_trigger(&opts, &handle, "_start");
+	TEST_NE(opts.trigger, NULL);
+
+	build_graph(&opts, &handle, "_start");
+	graph = graph_list;
+	while (graph && !uftrace_done) {
+		ret += print_graph(graph, &opts);
+		graph = graph->next;
+	}
+	TEST_NE(ret, 0);
+
+	while (graph_list) {
+		graph = graph_list;
+		graph_list = graph->next;
+
+		free(graph->func);
+		list_for_each_entry_safe(bt, btmp, &graph->bt_list, list) {
+			list_del(&bt->list);
+			free(bt);
+		}
+		graph_destroy(&graph->ug);
+		free(graph);
+	}
+	graph_remove_task();
+	free(opts.trigger);
+
+	release_test_data(&opts, &handle);
+	return TEST_OK;
+}
 #endif /* UNIT_TEST */

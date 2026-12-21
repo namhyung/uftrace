@@ -694,4 +694,41 @@ TEST_CASE(report_command2)
 	free(sort_keys);
 	return TEST_OK;
 }
+
+TEST_CASE(report_command3)
+{
+	struct uftrace_opts opts = {
+		.dirname = "report-csv-test",
+		.exename = read_exename(),
+		.max_stack = 10,
+		.depth = OPT_DEPTH_DEFAULT,
+		.fields =
+			"total,self,call,total-avg,total-min,total-max,self-avg,self-min,self-max",
+	};
+	struct uftrace_data handle;
+	char *sort_keys;
+
+	TEST_EQ(prepare_test_data(&opts, &handle), 0);
+
+	pr_dbg("report functions in CSV format\n");
+	format_mode = FORMAT_CSV;
+	sort_keys = convert_sort_keys(opts.sort_keys, AVG_NONE);
+	TEST_EQ(report_setup_sort(sort_keys), 1);
+	report_functions(&handle, &opts);
+	release_test_data(&opts, &handle);
+	free(sort_keys);
+
+	pr_dbg("report task in CSV format\n");
+	opts.dirname = "report-task-csv-test";
+	opts.fields = NULL;
+	TEST_EQ(prepare_test_data(&opts, &handle), 0);
+	sort_keys = xstrdup(OPT_SORT_KEYS);
+	TEST_EQ(report_setup_task(sort_keys), 1);
+	report_task(&handle, &opts);
+	release_test_data(&opts, &handle);
+	free(sort_keys);
+
+	format_mode = FORMAT_NORMAL;
+	return TEST_OK;
+}
 #endif /* UNIT_TEST */

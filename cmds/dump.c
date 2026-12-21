@@ -335,7 +335,7 @@ static void pr_args(struct uftrace_fstack_args *args)
 			strncpy(buf, ptr + 2, size);
 			buf[size] = '\0';
 
-			if (!memcmp(buf, &null_str, 4))
+			if (size == 4 && !memcmp(buf, &null_str, sizeof(null_str)))
 				strcpy(buf, "NULL");
 
 			if (spec->fmt == ARG_FMT_STD_STRING)
@@ -441,7 +441,7 @@ static void pr_retval(struct uftrace_fstack_args *args)
 			strncpy(buf, ptr + 2, size);
 			buf[size] = '\0';
 
-			if (!memcmp(buf, &null_str, 4))
+			if (size == 4 && !memcmp(buf, &null_str, sizeof(null_str)))
 				strcpy(buf, "NULL");
 
 			if (spec->fmt == ARG_FMT_STD_STRING)
@@ -1950,6 +1950,21 @@ int command_dump(int argc, char *argv[], struct uftrace_opts *opts)
 }
 
 #ifdef UNIT_TEST
+#include <regex.h>
+
+static bool match_regex(const char *str, const char *pattern)
+{
+	regex_t re;
+	int ret;
+
+	if (regcomp(&re, pattern, REG_EXTENDED | REG_NOSUB | REG_NEWLINE) != 0)
+		return false;
+
+	ret = regexec(&re, str, 0, NULL, 0);
+	regfree(&re);
+	return ret == 0;
+}
+
 TEST_CASE(dump_command1)
 {
 	struct uftrace_opts opts = {
@@ -1975,12 +1990,31 @@ TEST_CASE(dump_command1)
 			.perf_event     = dump_raw_perf_event,
 		},
 	};
+	FILE *saved_outfp, *fp;
+	char *buf = NULL;
+	size_t len = 0;
 
 	TEST_EQ(prepare_test_data(&opts, &handle), 0);
+
+	saved_outfp = outfp;
+	fp = open_memstream(&buf, &len);
+	TEST_NE(fp, NULL);
+	outfp = fp;
 
 	pr_dbg("dump each file contents\n");
 	do_dump_file(&dump.ops, &opts, &handle);
 
+	fclose(fp);
+	outfp = saved_outfp;
+
+	TEST_EQ(match_regex(buf, "^uftrace file header: magic += [0-9a-f]+$"), true);
+	TEST_EQ(match_regex(buf, "^uftrace file header: version += [0-9]+$"), true);
+	TEST_EQ(match_regex(buf, "^reading 10\\.dat$"), true);
+	TEST_EQ(match_regex(buf, "^reading 20\\.dat$"), true);
+	TEST_EQ(match_regex(buf, "^[0-9]+\\.[0-9]{9} +10: \\[entry\\] .+\\(0\\) depth: 0$"), true);
+	TEST_EQ(match_regex(buf, "^[0-9]+\\.[0-9]{9} +20: \\[exit \\] .+\\(0\\) depth: 0$"), true);
+
+	free(buf);
 	release_test_data(&opts, &handle);
 	return TEST_OK;
 }
@@ -1994,7 +2028,7 @@ TEST_CASE(dump_command2)
 		.depth = OPT_DEPTH_DEFAULT,
 	};
 	struct uftrace_data handle;
-	struct uftrace_raw_dump dump = {
+	struct uftrace_chrome_dump dump = {
 		.ops = {
 			.header         = dump_chrome_header,
 			.task_rstack    = dump_chrome_task_rstack,
@@ -2002,13 +2036,475 @@ TEST_CASE(dump_command2)
 			.perf_event     = dump_chrome_perf_event,
 			.footer         = dump_chrome_footer,
 		},
+		.opts = &opts,
 	};
+	FILE *saved_outfp, *fp;
+	char *buf = NULL;
+	size_t len = 0;
 
 	TEST_EQ(prepare_test_data(&opts, &handle), 0);
+
+	saved_outfp = outfp;
+	fp = open_memstream(&buf, &len);
+	TEST_NE(fp, NULL);
+	outfp = fp;
 
 	pr_dbg("dump contents in time order\n");
 	do_dump_replay(&dump.ops, &opts, &handle);
 
+	fclose(fp);
+	outfp = saved_outfp;
+
+	TEST_EQ(match_regex(buf, "^\\{\"traceEvents\":\\[$"), true);
+	TEST_EQ(match_regex(buf, "^\\{\"ts\":0,\"ph\":\"M\",\"pid\":10,\"name\":\"process_name\""),
+		true);
+	TEST_EQ(match_regex(buf, "^\\{\"ts\":[0-9]+\\.[0-9]{3},\"ph\":\"B\",\"pid\":10,\"name\":"),
+		true);
+	TEST_EQ(match_regex(buf, "^\\{\"ts\":[0-9]+\\.[0-9]{3},\"ph\":\"E\",\"pid\":10,\"name\":"),
+		true);
+	TEST_EQ(match_regex(buf, "\"displayTimeUnit\": \"ns\", \"metadata\": \\{"), true);
+
+	free(buf);
+	release_test_data(&opts, &handle);
+	return TEST_OK;
+}
+
+TEST_CASE(dump_command3)
+{
+	struct uftrace_opts opts = {
+		.dirname = "dump-flame-test",
+		.exename = read_exename(),
+		.max_stack = 10,
+		.depth = OPT_DEPTH_DEFAULT,
+		.sample_time = 1,
+	};
+	struct uftrace_data handle;
+	struct uftrace_flame_dump dump = {
+		.ops = {
+			.header = dump_flame_header,
+			.task_rstack = dump_flame_task_rstack,
+			.kernel_func = dump_flame_kernel_rstack,
+			.footer = dump_flame_footer,
+		},
+		.tasks = RB_ROOT,
+		.sample_time = opts.sample_time,
+	};
+	FILE *saved_outfp, *fp;
+	char *buf = NULL;
+	size_t len = 0;
+
+	TEST_EQ(prepare_test_data(&opts, &handle), 0);
+
+	saved_outfp = outfp;
+	fp = open_memstream(&buf, &len);
+	TEST_NE(fp, NULL);
+	outfp = fp;
+
+	pr_dbg("dump contents in flamegraph format\n");
+	do_dump_replay(&dump.ops, &opts, &handle);
+
+	fclose(fp);
+	outfp = saved_outfp;
+
+	TEST_EQ(match_regex(buf, "^[^;]+(;[^;]+)+ [0-9]+$"), true);
+
+	free(buf);
+	release_test_data(&opts, &handle);
+	return TEST_OK;
+}
+
+TEST_CASE(dump_command4)
+{
+	struct uftrace_opts opts = {
+		.dirname = "dump-graphviz-test",
+		.exename = read_exename(),
+		.max_stack = 10,
+		.depth = OPT_DEPTH_DEFAULT,
+	};
+	struct uftrace_data handle;
+	struct uftrace_graphviz_dump dump = {
+		.ops = {
+			.header = dump_graphviz_header,
+			.task_rstack = dump_graphviz_task_rstack,
+			.kernel_func = dump_graphviz_kernel_rstack,
+			.footer = dump_graphviz_footer,
+		},
+	};
+	FILE *saved_outfp, *fp;
+	char *buf = NULL;
+	size_t len = 0;
+
+	TEST_EQ(prepare_test_data(&opts, &handle), 0);
+
+	saved_outfp = outfp;
+	fp = open_memstream(&buf, &len);
+	TEST_NE(fp, NULL);
+	outfp = fp;
+
+	pr_dbg("dump contents in graphviz format\n");
+	do_dump_replay(&dump.ops, &opts, &handle);
+
+	fclose(fp);
+	outfp = saved_outfp;
+
+	TEST_EQ(match_regex(buf, "^# version\":\"uftrace "), true);
+	TEST_EQ(match_regex(buf, "^digraph \"[^\"]+\" \\{ $"), true);
+	TEST_EQ(match_regex(buf, "^    \"[^\"]+\" -> \"[^\"]+\" \\[xlabel = \"[0-9]+\"\\]$"), true);
+	TEST_EQ(match_regex(buf, "^\\}$"), true);
+
+	free(buf);
+	release_test_data(&opts, &handle);
+	return TEST_OK;
+}
+
+TEST_CASE(dump_command5)
+{
+	struct uftrace_opts opts = {
+		.dirname = "dump-mermaid-test",
+		.exename = read_exename(),
+		.max_stack = 10,
+		.depth = OPT_DEPTH_DEFAULT,
+	};
+	struct uftrace_data handle;
+	struct uftrace_mermaid_dump dump = {
+		.ops = {
+			.header = dump_mermaid_header,
+			.task_rstack = dump_mermaid_task_rstack,
+			.kernel_func = dump_mermaid_kernel_rstack,
+			.footer = dump_mermaid_footer,
+		},
+	};
+	FILE *saved_outfp, *fp;
+	char *buf = NULL;
+	size_t len = 0;
+
+	TEST_EQ(prepare_test_data(&opts, &handle), 0);
+
+	saved_outfp = outfp;
+	fp = open_memstream(&buf, &len);
+	TEST_NE(fp, NULL);
+	outfp = fp;
+
+	pr_dbg("dump contents in mermaid format\n");
+	do_dump_replay(&dump.ops, &opts, &handle);
+
+	fclose(fp);
+	outfp = saved_outfp;
+
+	TEST_EQ(match_regex(buf, "^<html>$"), true);
+	TEST_EQ(match_regex(buf, "^flowchart TB$"), true);
+	TEST_EQ(match_regex(buf, "^  [0-9]+_[0-9]+\\[\"[^\"]+\"\\] -->\\|[0-9]+\\| "
+				 "[0-9]+_[0-9]+\\[\"[^\"]+\"\\];$"),
+		true);
+	TEST_EQ(match_regex(buf, "^</html>$"), true);
+
+	free(buf);
+	release_test_data(&opts, &handle);
+	return TEST_OK;
+}
+
+TEST_CASE(dump_raw_debug)
+{
+	struct uftrace_opts opts = {
+		.dirname = "dump-debug-test",
+		.exename = read_exename(),
+		.max_stack = 10,
+		.depth = OPT_DEPTH_DEFAULT,
+	};
+	struct uftrace_data handle;
+	struct uftrace_raw_dump dump = {
+		.ops = {
+			.header = dump_raw_header,
+			.task_start = dump_raw_task_start,
+			.task_rstack = dump_raw_task_rstack,
+		},
+	};
+	struct uftrace_msg msg = { .magic = UFTRACE_MSG_MAGIC };
+	struct uftrace_msg_task tmsg = { .time = 1000, .pid = 10, .tid = 10 };
+	struct uftrace_msg_sess smsg = {
+		.task = { .time = 1000, .pid = 10, .tid = 10 },
+		.namelen = 8,
+	};
+	char exename[8] = "testbin";
+	char task_path[64];
+	unsigned char hex_sample[10] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+	uint64_t ofs = 0;
+	int saved_debug = debug;
+	FILE *saved_outfp, *fp;
+	char *buf = NULL;
+	size_t len = 0;
+
+	memcpy(smsg.sid, "0123456789abcdef", sizeof(smsg.sid));
+	TEST_EQ(prepare_test_data(&opts, &handle), 0);
+
+	saved_outfp = outfp;
+	fp = open_memstream(&buf, &len);
+	TEST_NE(fp, NULL);
+	outfp = fp;
+
+	pr_dbg("dump raw file in debug mode with task.txt and hex output\n");
+	debug = 1;
+	do_dump_file(&dump.ops, &opts, &handle);
+	pr_hex(&ofs, hex_sample, sizeof(hex_sample));
+
+	pr_dbg("dump legacy binary task file\n");
+	snprintf(task_path, sizeof(task_path), "%s/task", opts.dirname);
+	fp = fopen(task_path, "w");
+	TEST_NE(fp, NULL);
+	msg.type = UFTRACE_MSG_TASK_START;
+	msg.len = sizeof(tmsg);
+	fwrite(&msg, sizeof(msg), 1, fp);
+	fwrite(&tmsg, sizeof(tmsg), 1, fp);
+	msg.type = UFTRACE_MSG_FORK_END;
+	tmsg.tid = 20;
+	fwrite(&msg, sizeof(msg), 1, fp);
+	fwrite(&tmsg, sizeof(tmsg), 1, fp);
+	msg.type = UFTRACE_MSG_SESSION;
+	msg.len = sizeof(smsg) + sizeof(exename);
+	fwrite(&msg, sizeof(msg), 1, fp);
+	fwrite(&smsg, sizeof(smsg), 1, fp);
+	fwrite(exename, sizeof(exename), 1, fp);
+	fclose(fp);
+
+	TEST_EQ(pr_task(&opts), 0);
+
+	debug = saved_debug;
+	fclose(outfp);
+	outfp = saved_outfp;
+
+	TEST_EQ(match_regex(buf, "^2 tasks found$"), true);
+	TEST_EQ(match_regex(buf, "session of task 10: test-session-id "), true);
+	TEST_EQ(match_regex(buf, "task tid 10 \\(pid 10\\)$"), true);
+	TEST_EQ(match_regex(buf, "fork pid 20 \\(ppid 10\\)$"), true);
+	TEST_EQ(match_regex(buf, "<0000000000000000>: [0-9a-f]{2} "), true);
+	TEST_EQ(match_regex(buf, "session of task 10: 0123456789abcdef \\(testbin\\)$"), true);
+	TEST_EQ(ofs, sizeof(hex_sample));
+
+	free(buf);
+	release_test_data(&opts, &handle);
+	return TEST_OK;
+}
+
+static void add_dump_arg_spec(struct list_head *head, int idx, enum uftrace_arg_format fmt,
+			      int size, const char *type_name)
+{
+	struct uftrace_arg_spec *spec = xzalloc(sizeof(*spec));
+
+	spec->idx = idx;
+	spec->fmt = fmt;
+	spec->size = size;
+	if (type_name)
+		spec->type_name = xstrdup(type_name);
+	list_add_tail(&spec->list, head);
+}
+
+TEST_CASE(dump_raw_args)
+{
+	struct uftrace_opts opts = {
+		.dirname = "dump-args-test",
+		.exename = read_exename(),
+		.max_stack = 10,
+		.depth = OPT_DEPTH_DEFAULT,
+	};
+	struct uftrace_data handle;
+	struct uftrace_raw_dump dump = {};
+	struct uftrace_task_reader *task;
+	struct uftrace_record rec = {
+		.time = 250,
+		.type = UFTRACE_ENTRY,
+		.magic = RECORD_MAGIC,
+		.more = 1,
+		.depth = 0,
+	};
+	struct list_head specs = LIST_HEAD_INIT(specs);
+	struct uftrace_arg_spec *spec, *tmp;
+	unsigned char argbuf[128] = {};
+	unsigned char *p = argbuf;
+	int32_t iv = 0x1234;
+	uint16_t slen;
+	int32_t null_str = -1;
+	unsigned long ptr1 = 0xdeadbeefUL, ptr0 = 0;
+	char ev_data[16] = "hello-event";
+	FILE *saved_outfp, *fp;
+	char *buf = NULL;
+	size_t len = 0;
+
+	TEST_EQ(prepare_test_data(&opts, &handle), 0);
+
+	/* build entry arguments: int, str, NULL str, std::string, ptr, NULL ptr, struct */
+	add_dump_arg_spec(&specs, 1, ARG_FMT_SINT, 4, NULL);
+	memcpy(p, &iv, 4);
+	p += 4;
+	add_dump_arg_spec(&specs, 2, ARG_FMT_STR, 0, NULL);
+	slen = 2;
+	memcpy(p, &slen, 2);
+	memcpy(p + 2, "hi", 2);
+	p += 4;
+	add_dump_arg_spec(&specs, 3, ARG_FMT_STR, 0, NULL);
+	slen = 4;
+	memcpy(p, &slen, 2);
+	memcpy(p + 2, &null_str, 4);
+	p += 8;
+	add_dump_arg_spec(&specs, 4, ARG_FMT_STD_STRING, 0, NULL);
+	slen = 3;
+	memcpy(p, &slen, 2);
+	memcpy(p + 2, "cpp", 3);
+	p += 8;
+	add_dump_arg_spec(&specs, 5, ARG_FMT_PTR, sizeof(ptr1), NULL);
+	memcpy(p, &ptr1, sizeof(ptr1));
+	p += ALIGN(sizeof(ptr1), 4);
+	add_dump_arg_spec(&specs, 6, ARG_FMT_PTR, sizeof(ptr0), NULL);
+	memcpy(p, &ptr0, sizeof(ptr0));
+	p += ALIGN(sizeof(ptr0), 4);
+	add_dump_arg_spec(&specs, 7, ARG_FMT_STRUCT, 4, "Point");
+	p[0] = 0xaa;
+	p[1] = 0xbb;
+	p += 4;
+
+	/* also add return value specs sharing the same buffer prefix */
+	add_dump_arg_spec(&specs, RETVAL_IDX, ARG_FMT_SINT, 4, NULL);
+	add_dump_arg_spec(&specs, RETVAL_IDX, ARG_FMT_STR, 0, NULL);
+	add_dump_arg_spec(&specs, RETVAL_IDX, ARG_FMT_STR, 0, NULL);
+	add_dump_arg_spec(&specs, RETVAL_IDX, ARG_FMT_STD_STRING, 0, NULL);
+	add_dump_arg_spec(&specs, RETVAL_IDX, ARG_FMT_PTR, sizeof(ptr1), NULL);
+	add_dump_arg_spec(&specs, RETVAL_IDX, ARG_FMT_PTR, sizeof(ptr0), NULL);
+	add_dump_arg_spec(&specs, RETVAL_IDX, ARG_FMT_STRUCT, 4, "Point");
+
+	saved_outfp = outfp;
+	fp = open_memstream(&buf, &len);
+	TEST_NE(fp, NULL);
+	outfp = fp;
+
+	show_args = true;
+	task = &handle.tasks[0];
+	task->rstack = &rec;
+	task->args.args = &specs;
+	task->args.data = argbuf;
+	task->args.len = p - argbuf;
+
+	pr_dbg("dump entry args, exit retval, and user event\n");
+	dump_raw_task_rstack(&dump.ops, task, "foo");
+
+	rec.type = UFTRACE_EXIT;
+	dump_raw_task_rstack(&dump.ops, task, "foo");
+
+	rec.type = UFTRACE_EVENT;
+	rec.addr = EVENT_ID_EXTERN_DATA;
+	task->args.args = NULL;
+	task->args.data = ev_data;
+	task->args.len = strlen(ev_data) + 1;
+	dump_raw_task_event(&dump.ops, task);
+
+	task->args.data = NULL;
+	task->args.len = 0;
+	show_args = false;
+
+	fclose(fp);
+	outfp = saved_outfp;
+
+	TEST_EQ(match_regex(buf, "^  args\\[0\\] i32: 0x00001234$"), true);
+	TEST_EQ(match_regex(buf, "^  args\\[1\\] str: hi$"), true);
+	TEST_EQ(match_regex(buf, "^  args\\[2\\] str: NULL$"), true);
+	TEST_EQ(match_regex(buf, "^  args\\[3\\] std::string: cpp$"), true);
+	TEST_EQ(match_regex(buf, "^  args\\[4\\] p: 0xdeadbeef$"), true);
+	TEST_EQ(match_regex(buf, "^  args\\[5\\] p: 0$"), true);
+	TEST_EQ(match_regex(buf, "^  args\\[6\\] struct Point:$"), true);
+	TEST_EQ(match_regex(buf, "^  retval i32: 0x00001234$"), true);
+	TEST_EQ(match_regex(buf, "^  retval str: hi$"), true);
+	TEST_EQ(match_regex(buf, "^  retval str: NULL$"), true);
+	TEST_EQ(match_regex(buf, "^  retval std::string: cpp$"), true);
+	TEST_EQ(match_regex(buf, "^  retval p: 0xdeadbeef$"), true);
+	TEST_EQ(match_regex(buf, "^  retval struct Point:$"), true);
+	TEST_EQ(match_regex(buf, "\\[data \\] length = [0-9]+$"), true);
+	TEST_EQ(match_regex(buf, "^  external-data: msg=\"hello-event\"$"), true);
+
+	list_for_each_entry_safe(spec, tmp, &specs, list) {
+		list_del(&spec->list);
+		free(spec->type_name);
+		free(spec);
+	}
+	free(buf);
+	release_test_data(&opts, &handle);
+	return TEST_OK;
+}
+
+TEST_CASE(dump_chrome_range)
+{
+	struct uftrace_opts opts = {
+		.dirname = "dump-range-test",
+		.exename = read_exename(),
+		.max_stack = 10,
+		.depth = OPT_DEPTH_DEFAULT,
+		.range = {
+			.start = 203,
+			.stop = 206,
+		},
+	};
+	struct uftrace_data handle;
+	struct uftrace_chrome_dump dump = {
+		.ops = {
+			.header = dump_chrome_header,
+			.task_rstack = dump_chrome_task_rstack,
+			.kernel_func = dump_chrome_kernel_rstack,
+			.perf_event = dump_chrome_perf_event,
+			.footer = dump_chrome_footer,
+		},
+		.opts = &opts,
+	};
+	struct uftrace_record rec = {
+		.time = 204,
+		.type = UFTRACE_ENTRY,
+		.magic = RECORD_MAGIC,
+	};
+	struct uftrace_task_reader *task;
+	FILE *saved_outfp, *fp, *dev_null;
+	char *buf = NULL;
+	size_t len = 0;
+
+	TEST_EQ(prepare_test_data(&opts, &handle), 0);
+
+	free(handle.info.utc_offset);
+	handle.info.utc_offset = xstrdup("1");
+
+	saved_outfp = outfp;
+	fp = open_memstream(&buf, &len);
+	TEST_NE(fp, NULL);
+	outfp = fp;
+
+	pr_dbg("dump chrome replay within time range and utc offset\n");
+	do_dump_replay(&dump.ops, &opts, &handle);
+
+	pr_dbg("check chrome JSON escape, lost counter, and inverted time\n");
+	task = &handle.tasks[0];
+	task->rstack = &rec;
+	dump_chrome_task_rstack(&dump.ops, task, "fn\"a\\b");
+
+	rec.type = UFTRACE_LOST;
+	dump_chrome_task_rstack(&dump.ops, task, "lost");
+	TEST_EQ(dump.lost_event_cnt, 1);
+
+	dev_null = fopen("/dev/null", "w");
+	TEST_NE(dev_null, NULL);
+	logfp = dev_null;
+	dump_chrome_footer(&dump.ops, &handle, &opts);
+	logfp = stdout;
+	fclose(dev_null);
+
+	dump_raw_inverted_time(&dump.ops, task);
+
+	fclose(fp);
+	outfp = saved_outfp;
+
+	/* synthetic entry emitted at range_start (203) + utc_offset (1s) = 1000000.203 us */
+	TEST_EQ(match_regex(buf, "^\\{\"ts\":1000000\\.203,\"ph\":\"B\",\"pid\":10,\"name\":"),
+		true);
+	/* remaining active stack closed at last_time (206) + utc_offset (1s) */
+	TEST_EQ(match_regex(buf, "^\\{\"ts\":1000000\\.206,\"ph\":\"E\",\"pid\":10,\"name\":"),
+		true);
+	TEST_EQ(match_regex(buf, "\"name\":\"fn\\\\\"a\\\\\\\\b\""), true);
+	TEST_EQ(match_regex(buf, "inverted time - data seems broken"), true);
+
+	free(buf);
 	release_test_data(&opts, &handle);
 	return TEST_OK;
 }

@@ -424,4 +424,70 @@ TEST_CASE(hashmap_expand)
 	hashmap_free(hmap);
 	return TEST_OK;
 }
+
+static void *test_memo_init(void *key, void *context)
+{
+	int *cnt = context;
+
+	(*cnt)++;
+	return key;
+}
+
+static bool test_foreach_cb(void *key, void *value, void *context)
+{
+	int *cnt = context;
+
+	(*cnt)++;
+	return *cnt < 2;
+}
+
+TEST_CASE(hashmap_ops)
+{
+	Hashmap *hmap = hashmap_create(4, hashmap_default_hash, hashmap_default_equals);
+	hash_t k1 = 1, k2 = 9, k3 = 17, k4 = 99;
+	char *v1 = "a", *v2 = "b", *v3 = "c", *v4 = "d";
+	int memo_cnt = 0, iter_cnt = 0;
+
+	TEST_NE(hmap, NULL);
+	TEST_EQ(hashmap_size(hmap), 0);
+	TEST_GT(hashmap_current_capacity(hmap), 0);
+	TEST_NE(hashmap_hash("abc", 3), 0);
+
+	pr_dbg("test lock, put, overwrite, and collisions\n");
+	hashmap_lock(hmap);
+	hashmap_put(hmap, &k1, v1);
+	hashmap_put(hmap, &k2, v2);
+	hashmap_put(hmap, &k3, v3);
+	TEST_EQ(hashmap_put(hmap, &k1, v4), v1);
+	TEST_EQ(hashmap_get(hmap, &k1), v4);
+	TEST_EQ(hashmap_get(hmap, &k4), NULL);
+	TEST_EQ(hashmap_contains_key(hmap, &k4), false);
+	TEST_GT(hashmap_count_collisions(hmap), 0);
+	hashmap_unlock(hmap);
+
+	pr_dbg("test memoize and for_each\n");
+	TEST_EQ(hashmap_memoize(hmap, &k4, test_memo_init, &memo_cnt), &k4);
+	TEST_EQ(memo_cnt, 1);
+	TEST_EQ(hashmap_memoize(hmap, &k4, test_memo_init, &memo_cnt), &k4);
+	TEST_EQ(memo_cnt, 1);
+
+	hashmap_for_each(hmap, test_foreach_cb, &iter_cnt);
+	TEST_EQ(iter_cnt, 2);
+
+	pr_dbg("test remove and ptr hash/equals\n");
+	TEST_EQ(hashmap_remove(hmap, &k2), v2);
+	TEST_EQ(hashmap_remove(hmap, &k2), NULL);
+	TEST_EQ(hashmap_size(hmap), 3);
+	hashmap_free(hmap);
+
+	hmap = hashmap_create(4, hashmap_ptr_hash, hashmap_ptr_equals);
+	TEST_NE(hmap, NULL);
+	hashmap_put(hmap, &k1, v1);
+	TEST_EQ(hashmap_get(hmap, &k1), v1);
+	TEST_EQ(hashmap_ptr_equals(&k1, &k1), true);
+	TEST_EQ(hashmap_ptr_equals(&k1, &k2), false);
+	hashmap_free(hmap);
+
+	return TEST_OK;
+}
 #endif /* UNIT_TEST */

@@ -151,3 +151,81 @@ int agent_message_read_response(int fd, struct uftrace_msg *response)
 
 	return status;
 }
+
+#ifdef UNIT_TEST
+#include <sys/stat.h>
+
+TEST_CASE(agent_socket)
+{
+	struct sockaddr_un srv_addr, cli_addr, bad_addr;
+	struct uftrace_msg msg;
+	int srv_fd, cli_fd, acc_fd;
+	int val = 42, status = 0;
+	char big[16] = {};
+	pid_t pid = getpid();
+	bool created_dir = false;
+	FILE *dev_null;
+
+	if (mkdir(MCOUNT_AGENT_SOCKET_DIR, 0775) == 0)
+		created_dir = true;
+	else
+		TEST_EQ(errno, EEXIST);
+
+	pr_dbg("create and listen on agent socket\n");
+	srv_fd = agent_socket_create(&srv_addr, pid);
+	TEST_GE(srv_fd, 0);
+	socket_unlink(&srv_addr);
+	TEST_EQ(agent_listen(srv_fd, &srv_addr), 0);
+
+	pr_dbg("connect and accept on agent socket\n");
+	cli_fd = agent_socket_create(&cli_addr, pid);
+	TEST_GE(cli_fd, 0);
+	TEST_EQ(agent_connect(cli_fd, &cli_addr), 0);
+
+	acc_fd = agent_accept(srv_fd);
+	TEST_GE(acc_fd, 0);
+
+	pr_dbg("send and read agent message and response\n");
+	TEST_EQ(agent_message_send(cli_fd, UFTRACE_MSG_AGENT_SET_OPT, &val, sizeof(val)), 0);
+	TEST_EQ(agent_message_read_head(acc_fd, &msg), 0);
+	TEST_EQ(msg.type, UFTRACE_MSG_AGENT_SET_OPT);
+	TEST_EQ(msg.len, sizeof(val));
+	TEST_EQ(read_all(acc_fd, &status, sizeof(status)), 0);
+	TEST_EQ(status, val);
+
+	TEST_EQ(agent_message_send(acc_fd, UFTRACE_MSG_AGENT_OK, &val, sizeof(val)), 0);
+	TEST_EQ(agent_message_read_response(cli_fd, &msg), val);
+
+	pr_dbg("check error paths on invalid magic and oversized response\n");
+	TEST_EQ(agent_message_send(acc_fd, UFTRACE_MSG_AGENT_OK, big, sizeof(big)), 0);
+	TEST_EQ(agent_message_read_response(cli_fd, &msg), -1);
+	TEST_EQ(read_all(cli_fd, big, sizeof(big)), 0);
+
+	memset(&msg, 0, sizeof(msg));
+	TEST_EQ(write_all(acc_fd, &msg, sizeof(msg)), 0);
+	TEST_EQ(agent_message_read_response(cli_fd, &msg), -1);
+
+	dev_null = fopen("/dev/null", "w");
+	TEST_NE(dev_null, NULL);
+	logfp = dev_null;
+
+	memset(&bad_addr, 0, sizeof(bad_addr));
+	bad_addr.sun_family = AF_UNIX;
+	strncpy(bad_addr.sun_path, "/nonexistent_dir_uftrace/test.sock",
+		sizeof(bad_addr.sun_path) - 1);
+	TEST_EQ(agent_listen(cli_fd, &bad_addr), -1);
+	TEST_EQ(agent_connect(cli_fd, &bad_addr), -1);
+
+	logfp = stdout;
+	fclose(dev_null);
+
+	close(acc_fd);
+	close(cli_fd);
+	close(srv_fd);
+	socket_unlink(&srv_addr);
+	if (created_dir)
+		TEST_EQ(rmdir(MCOUNT_AGENT_SOCKET_DIR), 0);
+
+	return TEST_OK;
+}
+#endif /* UNIT_TEST */

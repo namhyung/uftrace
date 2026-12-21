@@ -23,14 +23,14 @@ static int dd_rv0_lifetime(struct demangle_data *dd);
 static int dd_rv0_path(struct demangle_data *dd);
 static int dd_rv0_type(struct demangle_data *dd);
 
-static int dd_rv0_base62_num(struct demangle_data *dd, int *num)
+static int dd_rv0_base62_num(struct demangle_data *dd, uint64_t *num)
 {
-	int n = 0;
+	uint64_t n = 0;
 	int orig_pos = dd->pos;
 
 	while (!dd_eof(dd) && dd_curr(dd) != '_') {
 		char c = dd_curr(dd);
-		int val;
+		unsigned val;
 
 		if (isdigit(c))
 			val = c - '0';
@@ -802,7 +802,7 @@ static int dd_rv0_generic_args(struct demangle_data *dd)
 
 static int dd_rv0_backref(struct demangle_data *dd)
 {
-	int num;
+	uint64_t num;
 	int old_pos;
 
 	if (dd_eof(dd))
@@ -810,6 +810,9 @@ static int dd_rv0_backref(struct demangle_data *dd)
 
 	DD_DEBUG_CONSUME(dd, 'B');
 	if (dd_rv0_base62_num(dd, &num) < 0)
+		return -1;
+
+	if (dd->len < 2 || num >= (uint64_t)(dd->len - 2))
 		return -1;
 
 	old_pos = dd->pos;
@@ -905,7 +908,7 @@ char *demangle_rust_v0(char *str)
 			.old = (s),                                                                \
 			.len = strlen(s),                                                          \
 		};                                                                                 \
-		int n;                                                                             \
+		uint64_t n;                                                                        \
                                                                                                    \
 		TEST_EQ(dd_rv0_base62_num(&dd, &n), 0);                                            \
 		TEST_EQ(n, v);                                                                     \
@@ -920,6 +923,8 @@ TEST_CASE(demangle_base62)
 	BASE62_TEST("Z_", 62);
 	BASE62_TEST("10_", 63);
 	BASE62_TEST("g7_", 1000);
+	BASE62_TEST("15kBYyAo9fc_", 0xca63f166dbe9293ULL);
+	BASE62_TEST("gStHSCytQ6I_", 0xc498bb9fafc482e9ULL);
 
 	return TEST_OK;
 }

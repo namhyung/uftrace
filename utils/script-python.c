@@ -872,4 +872,178 @@ void script_finish_for_python(void)
 	python_handle = NULL;
 }
 
+#ifdef UNIT_TEST
+#if defined(__SANITIZE_ADDRESS__)
+TEST_CASE(script_python)
+{
+	/* CPython runtime retains internal allocations after Py_Finalize() */
+	return TEST_SKIP;
+}
+#else
+#include <stdio.h>
+#include <unistd.h>
+
+#define PY_TEST_FILE "test_pyscript.py"
+#define PY_OUT_FILE "test_pyscript.out"
+
+static void append_py_arg_spec(struct list_head *head, int idx, enum uftrace_arg_format fmt,
+			       int size, const char *type_name)
+{
+	struct uftrace_arg_spec *spec = xzalloc(sizeof(*spec));
+
+	spec->idx = idx;
+	spec->fmt = fmt;
+	spec->size = size;
+	if (type_name)
+		spec->type_name = xstrdup(type_name);
+	list_add_tail(&spec->list, head);
+}
+
+TEST_CASE(script_python)
+{
+	static const char py_src[] =
+		"UFTRACE_FUNCS = ['foo', 'bar*']\n"
+		"ok = 0\n"
+		"def uftrace_begin(ctx):\n"
+		"    global ok\n"
+		"    assert ctx['version'] == 'test-ver'\n"
+		"    assert ctx['cmds'] == ('arg1',)\n"
+		"    ok += 1\n"
+		"def uftrace_entry(ctx):\n"
+		"    global ok\n"
+		"    assert ctx['name'] == 'foo'\n"
+		"    a = ctx['args']\n"
+		"    assert a[0] == 1 and a[1] == 2 and a[2] == 3 and a[3] == 4\n"
+		"    assert 1.4 < a[4] < 1.6 and 2.4 < a[5] < 2.6\n"
+		"    assert a[6] == 'hi' and a[7] == 'NULL' and a[8] == 'A'\n"
+		"    assert a[9] == 'struct: Point{}'\n"
+		"    ok += 1\n"
+		"def uftrace_exit(ctx):\n"
+		"    global ok\n"
+		"    assert ctx['name'] == 'foo' and ctx['retval'] == 99\n"
+		"    ok += 1\n"
+		"def uftrace_event(ctx):\n"
+		"    global ok\n"
+		"    assert ctx['name'] == 'ev' and ctx['args'] == 'data'\n"
+		"    ok += 1\n"
+		"def uftrace_end():\n"
+		"    with open('" PY_OUT_FILE "', 'w') as f:\n"
+		"        f.write(str(ok))\n";
+	struct script_info info = {
+		.name = PY_TEST_FILE,
+		.version = "test-ver",
+	};
+	struct script_context sc_ctx = {};
+	struct list_head args = LIST_HEAD_INIT(args);
+	struct uftrace_arg_spec *spec, *tmp;
+	unsigned char argbuf[128] = {};
+	unsigned char *p = argbuf;
+	int8_t v1 = 1;
+	int16_t v2 = 2;
+	int32_t v4 = 3;
+	int64_t v8 = 4;
+	float vf = 1.5f;
+	double vd = 2.5;
+	uint16_t slen;
+	int32_t null_str = -1;
+	int32_t retv = 99;
+	char res[16] = {};
+	FILE *fp;
+
+	setenv("PYTHONDONTWRITEBYTECODE", "1", 1);
+
+	fp = fopen(PY_TEST_FILE, "w");
+	TEST_NE(fp, NULL);
+	fputs(py_src, fp);
+	fclose(fp);
+
+	strv_append(&info.cmds, "arg1");
+
+	pr_dbg("init python script and check filters\n");
+	TEST_EQ(script_init_for_python(&info, PATT_GLOB), 0);
+	TEST_EQ(script_match_filter("foo"), 1);
+	TEST_EQ(script_match_filter("bar123"), 1);
+	TEST_EQ(script_match_filter("baz"), 0);
+
+	append_py_arg_spec(&args, 1, ARG_FMT_SINT, 1, NULL);
+	memcpy(p, &v1, 1);
+	p += 4;
+	append_py_arg_spec(&args, 2, ARG_FMT_SINT, 2, NULL);
+	memcpy(p, &v2, 2);
+	p += 4;
+	append_py_arg_spec(&args, 3, ARG_FMT_SINT, 4, NULL);
+	memcpy(p, &v4, 4);
+	p += 4;
+	append_py_arg_spec(&args, 4, ARG_FMT_SINT, 8, NULL);
+	memcpy(p, &v8, 8);
+	p += 8;
+	append_py_arg_spec(&args, 5, ARG_FMT_FLOAT, 4, NULL);
+	memcpy(p, &vf, 4);
+	p += 4;
+	append_py_arg_spec(&args, 6, ARG_FMT_FLOAT, 8, NULL);
+	memcpy(p, &vd, 8);
+	p += 8;
+	append_py_arg_spec(&args, 7, ARG_FMT_STR, 0, NULL);
+	slen = 2;
+	memcpy(p, &slen, 2);
+	memcpy(p + 2, "hi", 2);
+	p += 4;
+	append_py_arg_spec(&args, 8, ARG_FMT_STR, 0, NULL);
+	slen = 4;
+	memcpy(p, &slen, 2);
+	memcpy(p + 2, &null_str, 4);
+	p += 8;
+	append_py_arg_spec(&args, 9, ARG_FMT_CHAR, 1, NULL);
+	p[0] = 'A';
+	p += 4;
+	append_py_arg_spec(&args, 10, ARG_FMT_STRUCT, 4, "Point");
+	p += 4;
+	append_py_arg_spec(&args, RETVAL_IDX, ARG_FMT_SINT, 4, NULL);
+
+	pr_dbg("invoke python entry, exit, event, end callbacks\n");
+	sc_ctx.tid = 100;
+	sc_ctx.depth = 1;
+	sc_ctx.timestamp = 1000;
+	sc_ctx.address = 0x4000;
+	sc_ctx.name = "foo";
+	sc_ctx.argbuf = argbuf;
+	sc_ctx.arglen = p - argbuf;
+	sc_ctx.argspec = &args;
+	TEST_EQ(script_uftrace_entry(&sc_ctx), 0);
+
+	sc_ctx.duration = 500;
+	sc_ctx.argbuf = &retv;
+	sc_ctx.arglen = sizeof(retv);
+	TEST_EQ(script_uftrace_exit(&sc_ctx), 0);
+
+	sc_ctx.name = "ev";
+	sc_ctx.argbuf = "data";
+	sc_ctx.arglen = 0;
+	TEST_EQ(script_uftrace_event(&sc_ctx), 0);
+
+	TEST_EQ(script_atfork_prepare(), 0);
+	TEST_EQ(script_uftrace_end(), 0);
+
+	script_finish_for_python();
+	script_finish_filter();
+
+	fp = fopen(PY_OUT_FILE, "r");
+	TEST_NE(fp, NULL);
+	TEST_NE(fgets(res, sizeof(res), fp), NULL);
+	fclose(fp);
+	TEST_STREQ(res, "4");
+
+	list_for_each_entry_safe(spec, tmp, &args, list) {
+		list_del(&spec->list);
+		free(spec->type_name);
+		free(spec);
+	}
+	strv_free(&info.cmds);
+	unlink(PY_TEST_FILE);
+	unlink(PY_OUT_FILE);
+	return TEST_OK;
+}
+#endif /* __SANITIZE_ADDRESS__ */
+#endif /* UNIT_TEST */
+
 #endif /* !(HAVE_LIBPYTHON2 || HAVE_LIBPYTHON3) */

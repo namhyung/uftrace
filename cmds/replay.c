@@ -1342,4 +1342,58 @@ TEST_CASE(replay_command)
 	release_test_data(&opts, &handle);
 	return TEST_OK;
 }
+
+TEST_CASE(replay_command2)
+{
+	struct uftrace_opts opts = {
+		.dirname = "replay-flat-test",
+		.exename = read_exename(),
+		.max_stack = 10,
+		.depth = OPT_DEPTH_DEFAULT,
+		.flat = true,
+		.comment = true,
+		.column_view = true,
+		.column_offset = 2,
+		.task_newline = true,
+		.fields = "duration,tid,addr,time,delta,elapsed,task,module",
+	};
+	struct uftrace_data handle;
+	struct uftrace_task_reader *task;
+	struct uftrace_record rec = {
+		.type = UFTRACE_LOST,
+		.time = 250,
+		.addr = 5,
+	};
+
+	TEST_EQ(prepare_test_data(&opts, &handle), 0);
+
+	setup_field(&output_fields, &opts, &setup_default_field, field_table,
+		    ARRAY_SIZE(field_table));
+
+	pr_dbg("replay test data in flat format with all fields\n");
+	while (read_rstack(&handle, &task) == 0) {
+		if (!fstack_check_opts(task, &opts))
+			continue;
+		TEST_EQ(print_flat_rstack(&handle, task, &opts), 0);
+	}
+
+	pr_dbg("check lost, event, and warning printing in graph mode\n");
+	task = &handle.tasks[0];
+	task->rstack = &rec;
+	TEST_EQ(print_graph_rstack(&handle, task, &opts), 0);
+	rec.addr = 0;
+	TEST_EQ(print_graph_rstack(&handle, task, &opts), 0);
+	print_warning(task);
+
+	rec.type = UFTRACE_EVENT;
+	rec.addr = EVENT_ID_USER;
+	task->args.data = "msg";
+	task->args.len = 4;
+	TEST_EQ(print_graph_rstack(&handle, task, &opts), 0);
+	task->args.data = NULL;
+	task->args.len = 0;
+
+	release_test_data(&opts, &handle);
+	return TEST_OK;
+}
 #endif /* UNIT_TEST */
