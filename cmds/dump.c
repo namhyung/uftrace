@@ -2284,4 +2284,147 @@ TEST_CASE(dump_raw_debug)
 	release_test_data(&opts, &handle);
 	return TEST_OK;
 }
+
+static void add_dump_arg_spec(struct list_head *head, int idx, enum uftrace_arg_format fmt,
+			      int size, const char *type_name)
+{
+	struct uftrace_arg_spec *spec = xzalloc(sizeof(*spec));
+
+	spec->idx = idx;
+	spec->fmt = fmt;
+	spec->size = size;
+	if (type_name)
+		spec->type_name = xstrdup(type_name);
+	list_add_tail(&spec->list, head);
+}
+
+TEST_CASE(dump_raw_args)
+{
+	struct uftrace_opts opts = {
+		.dirname = "dump-args-test",
+		.exename = read_exename(),
+		.max_stack = 10,
+		.depth = OPT_DEPTH_DEFAULT,
+	};
+	struct uftrace_data handle;
+	struct uftrace_raw_dump dump = {};
+	struct uftrace_task_reader *task;
+	struct uftrace_record rec = {
+		.time = 250,
+		.type = UFTRACE_ENTRY,
+		.magic = RECORD_MAGIC,
+		.more = 1,
+		.depth = 0,
+	};
+	struct list_head specs = LIST_HEAD_INIT(specs);
+	struct uftrace_arg_spec *spec, *tmp;
+	unsigned char argbuf[128] = {};
+	unsigned char *p = argbuf;
+	int32_t iv = 0x1234;
+	uint16_t slen;
+	int32_t null_str = -1;
+	unsigned long ptr1 = 0xdeadbeefUL, ptr0 = 0;
+	char ev_data[16] = "hello-event";
+	FILE *saved_outfp, *fp;
+	char *buf = NULL;
+	size_t len = 0;
+
+	TEST_EQ(prepare_test_data(&opts, &handle), 0);
+
+	/* build entry arguments: int, str, NULL str, std::string, ptr, NULL ptr, struct */
+	add_dump_arg_spec(&specs, 1, ARG_FMT_SINT, 4, NULL);
+	memcpy(p, &iv, 4);
+	p += 4;
+	add_dump_arg_spec(&specs, 2, ARG_FMT_STR, 0, NULL);
+	slen = 2;
+	memcpy(p, &slen, 2);
+	memcpy(p + 2, "hi", 2);
+	p += 4;
+	add_dump_arg_spec(&specs, 3, ARG_FMT_STR, 0, NULL);
+	slen = 4;
+	memcpy(p, &slen, 2);
+	memcpy(p + 2, &null_str, 4);
+	p += 8;
+	add_dump_arg_spec(&specs, 4, ARG_FMT_STD_STRING, 0, NULL);
+	slen = 3;
+	memcpy(p, &slen, 2);
+	memcpy(p + 2, "cpp", 3);
+	p += 8;
+	add_dump_arg_spec(&specs, 5, ARG_FMT_PTR, sizeof(ptr1), NULL);
+	memcpy(p, &ptr1, sizeof(ptr1));
+	p += ALIGN(sizeof(ptr1), 4);
+	add_dump_arg_spec(&specs, 6, ARG_FMT_PTR, sizeof(ptr0), NULL);
+	memcpy(p, &ptr0, sizeof(ptr0));
+	p += ALIGN(sizeof(ptr0), 4);
+	add_dump_arg_spec(&specs, 7, ARG_FMT_STRUCT, 4, "Point");
+	p[0] = 0xaa;
+	p[1] = 0xbb;
+	p += 4;
+
+	/* also add return value specs sharing the same buffer prefix */
+	add_dump_arg_spec(&specs, RETVAL_IDX, ARG_FMT_SINT, 4, NULL);
+	add_dump_arg_spec(&specs, RETVAL_IDX, ARG_FMT_STR, 0, NULL);
+	add_dump_arg_spec(&specs, RETVAL_IDX, ARG_FMT_STR, 0, NULL);
+	add_dump_arg_spec(&specs, RETVAL_IDX, ARG_FMT_STD_STRING, 0, NULL);
+	add_dump_arg_spec(&specs, RETVAL_IDX, ARG_FMT_PTR, sizeof(ptr1), NULL);
+	add_dump_arg_spec(&specs, RETVAL_IDX, ARG_FMT_PTR, sizeof(ptr0), NULL);
+	add_dump_arg_spec(&specs, RETVAL_IDX, ARG_FMT_STRUCT, 4, "Point");
+
+	saved_outfp = outfp;
+	fp = open_memstream(&buf, &len);
+	TEST_NE(fp, NULL);
+	outfp = fp;
+
+	show_args = true;
+	task = &handle.tasks[0];
+	task->rstack = &rec;
+	task->args.args = &specs;
+	task->args.data = argbuf;
+	task->args.len = p - argbuf;
+
+	pr_dbg("dump entry args, exit retval, and user event\n");
+	dump_raw_task_rstack(&dump.ops, task, "foo");
+
+	rec.type = UFTRACE_EXIT;
+	dump_raw_task_rstack(&dump.ops, task, "foo");
+
+	rec.type = UFTRACE_EVENT;
+	rec.addr = EVENT_ID_EXTERN_DATA;
+	task->args.args = NULL;
+	task->args.data = ev_data;
+	task->args.len = strlen(ev_data) + 1;
+	dump_raw_task_event(&dump.ops, task);
+
+	task->args.data = NULL;
+	task->args.len = 0;
+	show_args = false;
+
+	fclose(fp);
+	outfp = saved_outfp;
+
+	TEST_EQ(match_regex(buf, "^  args\\[0\\] i32: 0x00001234$"), true);
+	TEST_EQ(match_regex(buf, "^  args\\[1\\] str: hi$"), true);
+	TEST_EQ(match_regex(buf, "^  args\\[2\\] str: NULL$"), true);
+	TEST_EQ(match_regex(buf, "^  args\\[3\\] std::string: cpp$"), true);
+	TEST_EQ(match_regex(buf, "^  args\\[4\\] p: 0xdeadbeef$"), true);
+	TEST_EQ(match_regex(buf, "^  args\\[5\\] p: 0$"), true);
+	TEST_EQ(match_regex(buf, "^  args\\[6\\] struct Point:$"), true);
+	TEST_EQ(match_regex(buf, "^  retval i32: 0x00001234$"), true);
+	TEST_EQ(match_regex(buf, "^  retval str: hi$"), true);
+	TEST_EQ(match_regex(buf, "^  retval str: NULL$"), true);
+	TEST_EQ(match_regex(buf, "^  retval std::string: cpp$"), true);
+	TEST_EQ(match_regex(buf, "^  retval p: 0xdeadbeef$"), true);
+	TEST_EQ(match_regex(buf, "^  retval struct Point:$"), true);
+	TEST_EQ(match_regex(buf, "\\[data \\] length = [0-9]+$"), true);
+	TEST_EQ(match_regex(buf, "^  external-data: msg=\"hello-event\"$"), true);
+
+	list_for_each_entry_safe(spec, tmp, &specs, list) {
+		list_del(&spec->list);
+		free(spec->type_name);
+		free(spec);
+	}
+	free(buf);
+	release_test_data(&opts, &handle);
+	return TEST_OK;
+}
 #endif /* UNIT_TEST */
