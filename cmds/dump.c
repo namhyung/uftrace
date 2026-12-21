@@ -335,7 +335,7 @@ static void pr_args(struct uftrace_fstack_args *args)
 			strncpy(buf, ptr + 2, size);
 			buf[size] = '\0';
 
-			if (!memcmp(buf, &null_str, 4))
+			if (size == 4 && !memcmp(buf, &null_str, sizeof(null_str)))
 				strcpy(buf, "NULL");
 
 			if (spec->fmt == ARG_FMT_STD_STRING)
@@ -441,7 +441,7 @@ static void pr_retval(struct uftrace_fstack_args *args)
 			strncpy(buf, ptr + 2, size);
 			buf[size] = '\0';
 
-			if (!memcmp(buf, &null_str, 4))
+			if (size == 4 && !memcmp(buf, &null_str, sizeof(null_str)))
 				strcpy(buf, "NULL");
 
 			if (spec->fmt == ARG_FMT_STD_STRING)
