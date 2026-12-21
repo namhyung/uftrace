@@ -1950,6 +1950,21 @@ int command_dump(int argc, char *argv[], struct uftrace_opts *opts)
 }
 
 #ifdef UNIT_TEST
+#include <regex.h>
+
+static bool match_regex(const char *str, const char *pattern)
+{
+	regex_t re;
+	int ret;
+
+	if (regcomp(&re, pattern, REG_EXTENDED | REG_NOSUB | REG_NEWLINE) != 0)
+		return false;
+
+	ret = regexec(&re, str, 0, NULL, 0);
+	regfree(&re);
+	return ret == 0;
+}
+
 TEST_CASE(dump_command1)
 {
 	struct uftrace_opts opts = {
@@ -1975,12 +1990,31 @@ TEST_CASE(dump_command1)
 			.perf_event     = dump_raw_perf_event,
 		},
 	};
+	FILE *saved_outfp, *fp;
+	char *buf = NULL;
+	size_t len = 0;
 
 	TEST_EQ(prepare_test_data(&opts, &handle), 0);
+
+	saved_outfp = outfp;
+	fp = open_memstream(&buf, &len);
+	TEST_NE(fp, NULL);
+	outfp = fp;
 
 	pr_dbg("dump each file contents\n");
 	do_dump_file(&dump.ops, &opts, &handle);
 
+	fclose(fp);
+	outfp = saved_outfp;
+
+	TEST_EQ(match_regex(buf, "^uftrace file header: magic += [0-9a-f]+$"), true);
+	TEST_EQ(match_regex(buf, "^uftrace file header: version += [0-9]+$"), true);
+	TEST_EQ(match_regex(buf, "^reading 10\\.dat$"), true);
+	TEST_EQ(match_regex(buf, "^reading 20\\.dat$"), true);
+	TEST_EQ(match_regex(buf, "^[0-9]+\\.[0-9]{9} +10: \\[entry\\] .+\\(0\\) depth: 0$"), true);
+	TEST_EQ(match_regex(buf, "^[0-9]+\\.[0-9]{9} +20: \\[exit \\] .+\\(0\\) depth: 0$"), true);
+
+	free(buf);
 	release_test_data(&opts, &handle);
 	return TEST_OK;
 }
@@ -2004,12 +2038,33 @@ TEST_CASE(dump_command2)
 		},
 		.opts = &opts,
 	};
+	FILE *saved_outfp, *fp;
+	char *buf = NULL;
+	size_t len = 0;
 
 	TEST_EQ(prepare_test_data(&opts, &handle), 0);
+
+	saved_outfp = outfp;
+	fp = open_memstream(&buf, &len);
+	TEST_NE(fp, NULL);
+	outfp = fp;
 
 	pr_dbg("dump contents in time order\n");
 	do_dump_replay(&dump.ops, &opts, &handle);
 
+	fclose(fp);
+	outfp = saved_outfp;
+
+	TEST_EQ(match_regex(buf, "^\\{\"traceEvents\":\\[$"), true);
+	TEST_EQ(match_regex(buf, "^\\{\"ts\":0,\"ph\":\"M\",\"pid\":10,\"name\":\"process_name\""),
+		true);
+	TEST_EQ(match_regex(buf, "^\\{\"ts\":[0-9]+\\.[0-9]{3},\"ph\":\"B\",\"pid\":10,\"name\":"),
+		true);
+	TEST_EQ(match_regex(buf, "^\\{\"ts\":[0-9]+\\.[0-9]{3},\"ph\":\"E\",\"pid\":10,\"name\":"),
+		true);
+	TEST_EQ(match_regex(buf, "\"displayTimeUnit\": \"ns\", \"metadata\": \\{"), true);
+
+	free(buf);
 	release_test_data(&opts, &handle);
 	return TEST_OK;
 }
@@ -2034,12 +2089,26 @@ TEST_CASE(dump_command3)
 		.tasks = RB_ROOT,
 		.sample_time = opts.sample_time,
 	};
+	FILE *saved_outfp, *fp;
+	char *buf = NULL;
+	size_t len = 0;
 
 	TEST_EQ(prepare_test_data(&opts, &handle), 0);
+
+	saved_outfp = outfp;
+	fp = open_memstream(&buf, &len);
+	TEST_NE(fp, NULL);
+	outfp = fp;
 
 	pr_dbg("dump contents in flamegraph format\n");
 	do_dump_replay(&dump.ops, &opts, &handle);
 
+	fclose(fp);
+	outfp = saved_outfp;
+
+	TEST_EQ(match_regex(buf, "^[^;]+(;[^;]+)+ [0-9]+$"), true);
+
+	free(buf);
 	release_test_data(&opts, &handle);
 	return TEST_OK;
 }
@@ -2061,12 +2130,29 @@ TEST_CASE(dump_command4)
 			.footer = dump_graphviz_footer,
 		},
 	};
+	FILE *saved_outfp, *fp;
+	char *buf = NULL;
+	size_t len = 0;
 
 	TEST_EQ(prepare_test_data(&opts, &handle), 0);
+
+	saved_outfp = outfp;
+	fp = open_memstream(&buf, &len);
+	TEST_NE(fp, NULL);
+	outfp = fp;
 
 	pr_dbg("dump contents in graphviz format\n");
 	do_dump_replay(&dump.ops, &opts, &handle);
 
+	fclose(fp);
+	outfp = saved_outfp;
+
+	TEST_EQ(match_regex(buf, "^# version\":\"uftrace "), true);
+	TEST_EQ(match_regex(buf, "^digraph \"[^\"]+\" \\{ $"), true);
+	TEST_EQ(match_regex(buf, "^    \"[^\"]+\" -> \"[^\"]+\" \\[xlabel = \"[0-9]+\"\\]$"), true);
+	TEST_EQ(match_regex(buf, "^\\}$"), true);
+
+	free(buf);
 	release_test_data(&opts, &handle);
 	return TEST_OK;
 }
@@ -2088,12 +2174,31 @@ TEST_CASE(dump_command5)
 			.footer = dump_mermaid_footer,
 		},
 	};
+	FILE *saved_outfp, *fp;
+	char *buf = NULL;
+	size_t len = 0;
 
 	TEST_EQ(prepare_test_data(&opts, &handle), 0);
+
+	saved_outfp = outfp;
+	fp = open_memstream(&buf, &len);
+	TEST_NE(fp, NULL);
+	outfp = fp;
 
 	pr_dbg("dump contents in mermaid format\n");
 	do_dump_replay(&dump.ops, &opts, &handle);
 
+	fclose(fp);
+	outfp = saved_outfp;
+
+	TEST_EQ(match_regex(buf, "^<html>$"), true);
+	TEST_EQ(match_regex(buf, "^flowchart TB$"), true);
+	TEST_EQ(match_regex(buf, "^  [0-9]+_[0-9]+\\[\"[^\"]+\"\\] -->\\|[0-9]+\\| "
+				 "[0-9]+_[0-9]+\\[\"[^\"]+\"\\];$"),
+		true);
+	TEST_EQ(match_regex(buf, "^</html>$"), true);
+
+	free(buf);
 	release_test_data(&opts, &handle);
 	return TEST_OK;
 }
