@@ -27,7 +27,6 @@
 #include "utils/filter.h"
 #include "utils/hashmap.h"
 #include "utils/list.h"
-#include "utils/rbtree.h"
 #include "utils/symbol.h"
 #include "utils/utils.h"
 
@@ -146,7 +145,7 @@ void mcount_save_code(struct mcount_disasm_info *info, unsigned call_size, void 
 	if (info->modified) {
 		/* save original instructions before modification */
 		orig->orig = orig->insn + patch_size - ALIGN(info->orig_size, 16);
-		memcpy(orig->orig, (void *)info->addr, info->orig_size);
+		memcpy(orig->orig, (void *)(info->addr + info->orig_offset), info->orig_size);
 
 		if (mcount_arch_ops.patch_branch)
 			mcount_arch_ops.patch_branch(info, orig);
@@ -746,6 +745,8 @@ void mcount_free_badsym(struct mcount_dynamic_info *mdi)
 #ifdef UNIT_TEST
 TEST_CASE(dynamic_find_code)
 {
+	/* fake original code: 4-byte prefix (orig_offset) + 4-byte body (orig_size) */
+	uint8_t code[] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
 	struct mcount_disasm_info info1 = {
 		.addr = 0x1000,
 		.insns = { 0xaa, 0xbb, 0xcc, 0xdd, },
@@ -758,8 +759,17 @@ TEST_CASE(dynamic_find_code)
 		.orig_size = 2,
 		.copy_size = 4,
 	};
+	struct mcount_disasm_info info3 = {
+		.addr = (unsigned long)code,
+		.insns = { 0x99, 0xaa, 0xbb, 0xcc },
+		.orig_offset = 4,
+		.orig_size = 4,
+		.copy_size = 4,
+		.modified = true,
+	};
 	uint8_t jmp_insn[] = { 0xcc };
 	uint8_t *insn;
+	struct mcount_orig_insn *moi;
 
 	pr_dbg("create hash map to search code\n");
 	code_hmap = hashmap_create(4, hashmap_ptr_hash, hashmap_ptr_equals);
@@ -767,6 +777,7 @@ TEST_CASE(dynamic_find_code)
 	pr_dbg("save fake code to the hash\n");
 	mcount_save_code(&info1, 0, jmp_insn, sizeof(jmp_insn));
 	mcount_save_code(&info2, 0, jmp_insn, sizeof(jmp_insn));
+	mcount_save_code(&info3, info3.orig_offset + 4, jmp_insn, sizeof(jmp_insn));
 
 	pr_dbg("freeze the code page\n");
 	mcount_freeze_code();
@@ -780,6 +791,13 @@ TEST_CASE(dynamic_find_code)
 	insn = mcount_find_code(info2.addr);
 	TEST_NE(insn, NULL);
 	TEST_MEMEQ(insn, info2.insns, info2.orig_size);
+
+	pr_dbg("finding the third (modified) code\n");
+	moi = mcount_find_insn(info3.addr + info3.orig_offset + 4);
+	TEST_NE(moi, NULL);
+	TEST_EQ(moi->orig_size, 4);
+	TEST_MEMEQ(moi->orig, code + 4, 4);
+	TEST_MEMEQ(moi->insn, info3.insns, info3.copy_size);
 
 	pr_dbg("release the code page and hash\n");
 	mcount_release_code();

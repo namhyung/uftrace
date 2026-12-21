@@ -635,13 +635,12 @@ int mcount_unpatch_func(struct mcount_dynamic_info *mdi, struct uftrace_symbol *
 	return result;
 }
 
-static void revert_normal_func(struct mcount_dynamic_info *mdi, struct uftrace_symbol *sym,
-			       struct mcount_disasm_engine *disasm)
+static void revert_normal_func(struct mcount_dynamic_info *mdi, struct uftrace_symbol *sym)
 {
 	void *addr = (void *)(uintptr_t)sym->addr + mdi->map->start;
 	struct mcount_orig_insn *moi;
 
-	if (!memcmp(addr, endbr64, sizeof(endbr64)))
+	if (sym->size > sizeof(endbr64) + CALL_INSN_SIZE && !memcmp(addr, endbr64, sizeof(endbr64)))
 		addr += sizeof(endbr64);
 
 	moi = mcount_find_insn((uintptr_t)addr + CALL_INSN_SIZE);
@@ -659,7 +658,7 @@ void mcount_arch_dynamic_recover(struct mcount_dynamic_info *mdi,
 
 	list_for_each_entry_safe(badsym, tmp, &mdi->bad_syms, list) {
 		if (!badsym->reverted)
-			revert_normal_func(mdi, badsym->sym, disasm);
+			revert_normal_func(mdi, badsym->sym);
 
 		list_del(&badsym->list);
 		free(badsym);
@@ -668,7 +667,9 @@ void mcount_arch_dynamic_recover(struct mcount_dynamic_info *mdi,
 
 static bool addr_in_prologue(struct mcount_disasm_info *info, unsigned long addr)
 {
-	return info->addr <= addr && addr < (info->addr + info->orig_size);
+	unsigned long start = info->addr + info->orig_offset;
+
+	return start <= addr && addr < (start + info->orig_size);
 }
 
 int mcount_arch_branch_table_size(struct mcount_disasm_info *info)
@@ -737,3 +738,31 @@ void mcount_arch_patch_branch(struct mcount_disasm_info *info, struct mcount_ori
 		entry_offset += ARCH_BRANCH_ENTRY_SIZE;
 	}
 }
+
+#ifdef UNIT_TEST
+TEST_CASE(dynamic_x86_cet_prologue)
+{
+	struct mcount_disasm_info info = {
+		.addr = 0x1000,
+		.orig_offset = ENDBR_INSN_SIZE,
+		.orig_size = 7,
+		.nr_branch = 3,
+		.branch_info = {
+			{ .branch_target = 0x1000 }, /* endbr64 -> needs trampoline */
+			{ .branch_target = 0x1008 }, /* inside [+4, +11) -> in prologue */
+			{ .branch_target = 0x100b }, /* after prologue -> needs trampoline */
+		},
+	};
+
+	TEST_EQ(addr_in_prologue(&info, 0x1000), false);
+	TEST_EQ(addr_in_prologue(&info, 0x1003), false);
+	TEST_EQ(addr_in_prologue(&info, 0x1004), true);
+	TEST_EQ(addr_in_prologue(&info, 0x1008), true);
+	TEST_EQ(addr_in_prologue(&info, 0x100a), true);
+	TEST_EQ(addr_in_prologue(&info, 0x100b), false);
+
+	TEST_EQ(mcount_arch_branch_table_size(&info), 2 * ARCH_BRANCH_ENTRY_SIZE);
+
+	return TEST_OK;
+}
+#endif /* UNIT_TEST */

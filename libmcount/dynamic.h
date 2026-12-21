@@ -86,7 +86,6 @@ void mcount_dynamic_dlopen(struct uftrace_sym_info *sinfo, struct dl_phdr_info *
 void mcount_dynamic_finish(void);
 
 struct mcount_orig_insn {
-	struct rb_node node;
 	unsigned long addr;
 	void *orig;
 	void *insn;
