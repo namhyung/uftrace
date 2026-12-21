@@ -216,6 +216,13 @@ void mcount_arch_find_module(struct mcount_dynamic_info *mdi, struct uftrace_sym
 		if (sym->name[0] == '_')
 			continue;
 
+		if (sym->size < CALL_INSN_SIZE)
+			continue;
+
+		if (sym->size >= sizeof(endbr64) + CALL_INSN_SIZE &&
+		    !memcmp(code_addr, endbr64, sizeof(endbr64)))
+			code_addr += sizeof(endbr64);
+
 		/*
 		 * there might be some chances of not having patchable section
 		 * '__patchable_function_entries' but shows the NOPs pattern.
@@ -264,8 +271,11 @@ static int patch_fentry_code(struct mcount_dynamic_info *mdi, struct uftrace_sym
 	unsigned int target_addr;
 
 	/* skip 'endbr64' instruction, which is inserted by (implicit) -fcf-protection option. */
-	if (!memcmp(insn, endbr64, sizeof(endbr64)))
+	if (sym->size >= sizeof(endbr64) && !memcmp(insn, endbr64, sizeof(endbr64))) {
+		if (sym->size <= sizeof(endbr64) + CALL_INSN_SIZE)
+			return INSTRUMENT_SKIPPED;
 		insn += sizeof(endbr64);
+	}
 
 	/* support patchable function entry and __fentry__ at the beginning */
 	if (memcmp(insn, patchable_gcc_nop, sizeof(patchable_gcc_nop)) &&
@@ -519,18 +529,18 @@ static int patch_normal_func(struct mcount_dynamic_info *mdi, struct uftrace_sym
 	return INSTRUMENT_SUCCESS;
 }
 
-static int unpatch_func(uint8_t *insn, char *name)
+static int unpatch_func(uint8_t *insn, char *name, unsigned size)
 {
 	uint8_t nop5[] = { 0x0f, 0x1f, 0x44, 0x00, 0x00 };
 	uint8_t nop6[] = { 0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00 };
 	uint8_t *nop_insn;
 	size_t nop_size;
 
-	if (*insn == 0xe8) {
+	if (size >= sizeof(nop5) && *insn == 0xe8) {
 		nop_insn = nop5;
 		nop_size = sizeof(nop5);
 	}
-	else if (insn[0] == 0xff && insn[1] == 0x15) {
+	else if (size >= sizeof(nop6) && insn[0] == 0xff && insn[1] == 0x15) {
 		nop_insn = nop6;
 		nop_size = sizeof(nop6);
 	}
@@ -547,9 +557,20 @@ static int unpatch_func(uint8_t *insn, char *name)
 
 static int unpatch_fentry_func(struct mcount_dynamic_info *mdi, struct uftrace_symbol *sym)
 {
-	uint64_t sym_addr = sym->addr + mdi->map->start;
+	uint8_t *insn = (void *)sym->addr + mdi->map->start;
+	unsigned size = sym->size;
 
-	return unpatch_func((void *)sym_addr, sym->name);
+	if (size < CALL_INSN_SIZE)
+		return INSTRUMENT_SKIPPED;
+
+	if (!memcmp(insn, endbr64, sizeof(endbr64))) {
+		if (size < sizeof(endbr64) + CALL_INSN_SIZE)
+			return INSTRUMENT_SKIPPED;
+		insn += sizeof(endbr64);
+		size -= sizeof(endbr64);
+	}
+
+	return unpatch_func(insn, sym->name, size);
 }
 
 static int cmp_loc(const void *a, const void *b)
@@ -573,7 +594,8 @@ static int unpatch_mcount_func(struct mcount_dynamic_info *mdi, struct uftrace_s
 
 		if (loc != NULL) {
 			uint8_t *insn = (uint8_t *)*loc;
-			return unpatch_func(insn + mdi->map->start, sym->name);
+			return unpatch_func(insn + mdi->map->start, sym->name,
+					    sym->addr + sym->size - *loc);
 		}
 	}
 
