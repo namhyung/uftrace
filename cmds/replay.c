@@ -510,14 +510,9 @@ void get_argspec_string(struct uftrace_task_reader *task, char *args, size_t len
 			}
 			/* fall through */
 		case ARG_FMT_SINT:
+		case ARG_FMT_UINT:
 		case ARG_FMT_HEX:
 		case ARG_FMT_OCT:
-			idx = ffs(spec->size) - 1;
-			break;
-		case ARG_FMT_UINT:
-			memcpy(val.v, data, spec->size);
-			if ((unsigned long)val.i > 100000UL)
-				fmt = 'x';
 			idx = ffs(spec->size) - 1;
 			break;
 		default:
