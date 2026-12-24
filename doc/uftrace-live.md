@@ -683,9 +683,11 @@ fpargN is for floating-point arguments.
 Users can optionally specify a format and size for the arguments and/or return
 values.  The "d" format or without format field, uftrace treats them as
 'long int' type for integers and 'double' for floating-point numbers.
-The "i" format makes it signed integer type and "u" format is for unsigned
-type.  Both are printed as decimal while "x" format makes it printed as
-hexadecimal, and "o" format makes it printed as octal.  The "s" format is for
+With the "d" format (or no format), uftrace can switch automatically from
+decimal to hexadecimal for large integers.
+The "i" format prints signed integers in decimal.  The "u" format prints
+unsigned integers in decimal.
+The "x" format prints hexadecimal and "o" prints octal.  The "s" format is for
 null-terminated string type and "c" format is for character type.
 The "f" format is for floating-point type and is
 meaningful only for return value (generally).  Note that fpargN doesn't take

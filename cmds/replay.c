@@ -380,6 +380,8 @@ static void print_task_newline(int current_tid)
 
 static void print_char(char **args, size_t *len, const char c)
 {
+	if (*len <= 1)
+		return;
 	**args = c;
 	*args += 1;
 	*len -= 1;
@@ -387,12 +389,17 @@ static void print_char(char **args, size_t *len, const char c)
 
 static void print_args(char **args, size_t *len, const char *fmt, ...)
 {
-	int x;
+	size_t x;
 	va_list ap;
 
 	va_start(ap, fmt);
 	x = vsnprintf(*args, *len, fmt, ap);
 	va_end(ap);
+	/* vsnprintf() returns a negative value on error */
+	if ((ssize_t)x < 0)
+		return;
+	if (x >= *len)
+		x = *len ? *len - 1 : 0;
 	*args += x;
 	*len -= x;
 }
@@ -510,14 +517,9 @@ void get_argspec_string(struct uftrace_task_reader *task, char *args, size_t len
 			}
 			/* fall through */
 		case ARG_FMT_SINT:
+		case ARG_FMT_UINT:
 		case ARG_FMT_HEX:
 		case ARG_FMT_OCT:
-			idx = ffs(spec->size) - 1;
-			break;
-		case ARG_FMT_UINT:
-			memcpy(val.v, data, spec->size);
-			if ((unsigned long)val.i > 100000UL)
-				fmt = 'x';
 			idx = ffs(spec->size) - 1;
 			break;
 		default:
@@ -724,10 +726,11 @@ next:
 	if (needs_paren) {
 		print_args(&args, &len, ")");
 	}
-	else {
-		if (needs_semi_colon)
-			args[n++] = ';';
-		args[n] = '\0';
+	else if (needs_semi_colon) {
+		print_args(&args, &len, ";");
+	}
+	else if (len > 0) {
+		*args = '\0';
 	}
 }
 
@@ -1286,6 +1289,51 @@ static const char *record_type_str(struct uftrace_record *rec)
 		break;
 	}
 	return "UNKNOWN";
+}
+
+TEST_CASE(replay_args_buffer)
+{
+	int retval = 1234;
+	struct uftrace_arg_spec spec = {
+		.idx = RETVAL_IDX,
+		.fmt = ARG_FMT_SINT,
+		.size = sizeof(retval),
+	};
+	struct uftrace_task_reader task = {
+		.args.data = &retval,
+	};
+	LIST_HEAD(arg_list);
+	char buf[16];
+	char *args = buf;
+	size_t len = 8;
+	int i;
+
+	pr_dbg("cut formatted text at the end of the buffer\n");
+	memset(buf, 'x', sizeof(buf));
+	print_args(&args, &len, "%s", "0123456789");
+	TEST_EQ(len, (size_t)1);
+	TEST_STREQ("0123456", buf);
+
+	pr_dbg("cut characters at the end of the buffer\n");
+	memset(buf, 'x', sizeof(buf));
+	args = buf;
+	len = 8;
+	for (i = 0; i < 10; i++)
+		print_char(&args, &len, '0' + i);
+	print_args(&args, &len, ")");
+	TEST_STREQ("0123456", buf);
+	TEST_EQ(buf[8], 'x');
+
+	pr_dbg("cut the semi-colon after a return value that fills the buffer\n");
+	memset(buf, 'x', sizeof(buf));
+	list_add_tail(&spec.list, &arg_list);
+	task.args.args = &arg_list;
+	get_argspec_string(&task, buf, 8,
+			   IS_RETVAL | NEEDS_ASSIGNMENT | NEEDS_SEMI_COLON | HAS_MORE);
+	TEST_STREQ(" = 1234", buf);
+	TEST_EQ(buf[8], 'x');
+
+	return TEST_OK;
 }
 
 TEST_CASE(replay_command)
