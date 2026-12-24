@@ -562,7 +562,13 @@ void get_argspec_string(struct uftrace_task_reader *task, char *args, size_t len
 				* if value of character is over than 128(0x80),
 				* then it will be UTF-8 string
 				*/
-				if (*p) {
+				if (*p && len > 1 && slen >= len) {
+					print_args(&args, &len, "%.*s", utf8_cut_len(str, len - 1),
+						   str);
+					/* the string is cut, stop the output here */
+					len = 1;
+				}
+				else if (*p) {
 					print_args(&args, &len, "%.*s", slen, str);
 				}
 				else {
@@ -1294,6 +1300,11 @@ static const char *record_type_str(struct uftrace_record *rec)
 TEST_CASE(replay_args_buffer)
 {
 	int retval = 1234;
+	struct {
+		unsigned short len;
+		char data[10];
+	} str = { 9, "\u20ac\u20ac\u20ac" };
+	const char *saved_color = color_string;
 	struct uftrace_arg_spec spec = {
 		.idx = RETVAL_IDX,
 		.fmt = ARG_FMT_SINT,
@@ -1332,6 +1343,16 @@ TEST_CASE(replay_args_buffer)
 			   IS_RETVAL | NEEDS_ASSIGNMENT | NEEDS_SEMI_COLON | HAS_MORE);
 	TEST_STREQ(" = 1234", buf);
 	TEST_EQ(buf[8], 'x');
+
+	pr_dbg("do not split a UTF-8 character at the end of the buffer\n");
+	memset(buf, 'x', sizeof(buf));
+	spec.fmt = ARG_FMT_STR;
+	task.args.data = &str;
+	color_string = "";
+	get_argspec_string(&task, buf, 12, IS_RETVAL | NEEDS_ASSIGNMENT | HAS_MORE);
+	color_string = saved_color;
+	TEST_STREQ(" = \"\u20ac\u20ac", buf);
+	TEST_EQ(buf[12], 'x');
 
 	return TEST_OK;
 }

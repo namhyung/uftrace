@@ -795,6 +795,44 @@ char *json_quote(char *str, int *len)
 	return p;
 }
 
+/*
+ * Return the length to cut @str at @len bytes without splitting a UTF-8
+ * character.  The @str should be longer than @len or have a NUL at @len.
+ * Only the form of the bytes is checked, not if the character is valid.
+ */
+unsigned utf8_cut_len(const char *str, unsigned len)
+{
+	unsigned pos = len;
+	unsigned i, size;
+	unsigned char c;
+
+	/* no character is split if the next byte does not continue one */
+	if ((str[len] & 0xc0) != 0x80)
+		return len;
+
+	/* find the first byte of the character, it can have 3 more bytes */
+	while (pos > 0 && len - pos < 3 && (str[pos] & 0xc0) == 0x80)
+		pos--;
+
+	c = str[pos];
+	if (c >= 0xc2 && c <= 0xdf)
+		size = 2;
+	else if (c >= 0xe0 && c <= 0xef)
+		size = 3;
+	else if (c >= 0xf0 && c <= 0xf4)
+		size = 4;
+	else
+		return len;
+
+	for (i = 1; i < size; i++) {
+		if ((str[pos + i] & 0xc0) != 0x80)
+			return len;
+	}
+
+	/* the character may end before @len */
+	return pos + size > len ? pos : len;
+}
+
 static int setargs(char *args, char **argv)
 {
 	int count = 0;
@@ -1441,6 +1479,28 @@ TEST_CASE(utils_make_cpumask_str)
 			    "ffffffff ffffffff ffffffff ffffffff "
 			    "ffffffff ffffffff ffffffff ffffffff "
 			    "ffffffff ffffffff ffffffff ffffffff");
+
+	return TEST_OK;
+}
+
+TEST_CASE(utils_utf8_cut_len)
+{
+	pr_dbg("move the cut to the start of a UTF-8 character\n");
+	TEST_EQ(utf8_cut_len("ab\xc3\xa9", 3), 2U);
+	TEST_EQ(utf8_cut_len("a\xe2\x82\xac", 2), 1U);
+	TEST_EQ(utf8_cut_len("a\xe2\x82\xac", 3), 1U);
+	TEST_EQ(utf8_cut_len("\xf0\x9f\x98\x80", 3), 0U);
+
+	pr_dbg("keep the length if it does not split a character\n");
+	TEST_EQ(utf8_cut_len("abcd", 2), 2U);
+	TEST_EQ(utf8_cut_len("\xc3\xa9\xc3\xa9", 2), 2U);
+	TEST_EQ(utf8_cut_len("\xe2\x82\xac", 3), 3U);
+
+	pr_dbg("keep the length if no complete sequence crosses it\n");
+	TEST_EQ(utf8_cut_len("\x80\x80\x80\x80\x80", 4), 4U);
+	TEST_EQ(utf8_cut_len("ab\xe2\x82", 3), 3U);
+	TEST_EQ(utf8_cut_len("\xc3\xa9\x80", 2), 2U);
+	TEST_EQ(utf8_cut_len("\xff\x80\x80", 1), 1U);
 
 	return TEST_OK;
 }

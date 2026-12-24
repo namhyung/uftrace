@@ -473,10 +473,12 @@ static unsigned save_to_argbuf(void *argbuf, struct list_head *args_spec,
 
 					/* truncate long string */
 					if (i == ARG_STR_MAX) {
-						dst[i - 3] = '.';
-						dst[i - 2] = '.';
-						dst[i - 1] = '.';
-						dst[i] = '\0';
+						len = utf8_cut_len(dst, i - 3);
+						dst[len++] = '.';
+						dst[len++] = '.';
+						dst[len++] = '.';
+						dst[len] = '\0';
+						break;
 					}
 					if (!dst[i])
 						break;
