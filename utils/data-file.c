@@ -58,8 +58,13 @@ int read_task_file(struct uftrace_session_link *sess, char *dirname, bool needs_
 		case UFTRACE_MSG_SESSION:
 			if (read_all(fd, &smsg, sizeof(smsg)) < 0)
 				goto out;
+			if (smsg.namelen < 0 || smsg.namelen >= (int)sizeof(buf)) {
+				pr_dbg("invalid session name length: %d\n", smsg.namelen);
+				goto out;
+			}
 			if (read_all(fd, buf, smsg.namelen) < 0)
 				goto out;
+			buf[smsg.namelen] = '\0';
 			if (smsg.namelen % 8 && read_all(fd, pad, 8 - (smsg.namelen % 8)) < 0)
 				goto out;
 
@@ -858,6 +863,79 @@ TEST_CASE(data_basic)
 	if (remove_test_data(&opts) < 0)
 		pr_dbg("failed to remove data\n");
 
+	return TEST_OK;
+}
+
+static int write_old_task_file(const char *filename, int namelen, const void *name, size_t size)
+{
+	struct uftrace_msg msg = {
+		.magic = UFTRACE_MSG_MAGIC,
+	};
+	struct uftrace_msg_task task_msg = {
+		.time = 100,
+		.pid = 10,
+		.tid = 10,
+	};
+	struct uftrace_msg_sess sess_msg = {
+		.task = { .time = 200, .pid = 10, .tid = 10 },
+		.sid = TEST_SESSION_ID,
+		.namelen = namelen,
+	};
+	FILE *fp;
+
+	fp = fopen(filename, "w");
+	if (fp == NULL)
+		return -1;
+
+	msg.type = UFTRACE_MSG_TASK_START;
+	msg.len = sizeof(task_msg);
+	fwrite(&msg, sizeof(msg), 1, fp);
+	fwrite(&task_msg, sizeof(task_msg), 1, fp);
+
+	msg.type = UFTRACE_MSG_SESSION;
+	msg.len = sizeof(sess_msg) + size;
+	fwrite(&msg, sizeof(msg), 1, fp);
+	fwrite(&sess_msg, sizeof(sess_msg), 1, fp);
+	fwrite(name, size, 1, fp);
+
+	return fclose(fp);
+}
+
+TEST_CASE(data_old_task_file)
+{
+	char dirname[] = "old-task-test";
+	char filename[] = "old-task-test/task";
+	int invalid_len[] = { 4096, 1024, -1 };
+	struct uftrace_session_link link = {
+		.root = RB_ROOT,
+		.tasks = RB_ROOT,
+	};
+	char name[4096];
+	unsigned i;
+
+	if (create_directory(dirname) < 0)
+		return TEST_SKIP;
+
+	memset(name, 'A', sizeof(name));
+	for (i = 0; i < ARRAY_SIZE(invalid_len); i++) {
+		pr_dbg("reject invalid session name length: %d\n", invalid_len[i]);
+		TEST_EQ(write_old_task_file(filename, invalid_len[i], name, sizeof(name)), 0);
+		TEST_EQ(read_task_file(&link, dirname, false, false, false, false), -1);
+		TEST_EQ(link.first, NULL);
+		delete_sessions(&link);
+		memset(&link, 0, sizeof(link));
+	}
+
+	pr_dbg("read a session name without padding\n");
+	TEST_EQ(write_old_task_file(filename, 8, "unittest", 8), 0);
+	TEST_EQ(read_task_file(&link, dirname, false, false, false, false), 0);
+	TEST_NE(link.first, NULL);
+	TEST_STREQ(link.first->exename, "unittest");
+	TEST_NE(link.first_task, NULL);
+	TEST_STREQ(link.first_task->comm, "unittest");
+	delete_sessions(&link);
+
+	remove_directory(dirname);
 	return TEST_OK;
 }
 #endif /* UNIT_TEST */
