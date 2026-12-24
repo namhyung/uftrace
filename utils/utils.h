@@ -384,6 +384,7 @@ uint64_t parse_timestamp(char *arg);
 
 char *strjoin(char *left, char *right, const char *delim);
 char *json_quote(char *str, int *len);
+unsigned utf8_cut_len(const char *str, unsigned len);
 
 int make_cpulist_str(uint32_t *mask, int nr_cpus, char *buf, int bufsize);
 int make_cpumask_str(uint32_t *mask, int nr_cpus, char *buf, int bufsize);
