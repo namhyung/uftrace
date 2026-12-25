@@ -86,7 +86,6 @@ void mcount_dynamic_dlopen(struct uftrace_sym_info *sinfo, struct dl_phdr_info *
 void mcount_dynamic_finish(void);
 
 struct mcount_orig_insn {
-	struct rb_node node;
 	unsigned long addr;
 	void *orig;
 	void *insn;
@@ -108,6 +107,7 @@ struct cond_branch_info {
  * @sym : symbol for the function
  * @addr : currently targeted function address.
  * @insns : byte array to store instruction.
+ * @orig_offset : offset to original instructions (e.g. after ENDBR64)
  * @orig_size : size of original instructions
  * @copy_size : size of copied instructions (may be modified)
  * @modified : whether instruction is changed
@@ -117,11 +117,11 @@ struct mcount_disasm_info {
 	struct uftrace_symbol *sym;
 	unsigned long addr;
 	unsigned char insns[64];
+	int orig_offset;
 	int orig_size;
 	int copy_size;
 	bool modified;
 	bool has_jump;
-	bool has_intel_cet;
 	uint8_t nr_branch;
 	struct cond_branch_info branch_info[MAX_COND_BRANCH];
 };

@@ -216,6 +216,13 @@ void mcount_arch_find_module(struct mcount_dynamic_info *mdi, struct uftrace_sym
 		if (sym->name[0] == '_')
 			continue;
 
+		if (sym->size < CALL_INSN_SIZE)
+			continue;
+
+		if (sym->size >= sizeof(endbr64) + CALL_INSN_SIZE &&
+		    !memcmp(code_addr, endbr64, sizeof(endbr64)))
+			code_addr += sizeof(endbr64);
+
 		/*
 		 * there might be some chances of not having patchable section
 		 * '__patchable_function_entries' but shows the NOPs pattern.
@@ -264,8 +271,11 @@ static int patch_fentry_code(struct mcount_dynamic_info *mdi, struct uftrace_sym
 	unsigned int target_addr;
 
 	/* skip 'endbr64' instruction, which is inserted by (implicit) -fcf-protection option. */
-	if (!memcmp(insn, endbr64, sizeof(endbr64)))
+	if (sym->size >= sizeof(endbr64) && !memcmp(insn, endbr64, sizeof(endbr64))) {
+		if (sym->size <= sizeof(endbr64) + CALL_INSN_SIZE)
+			return INSTRUMENT_SKIPPED;
 		insn += sizeof(endbr64);
+	}
 
 	/* support patchable function entry and __fentry__ at the beginning */
 	if (memcmp(insn, patchable_gcc_nop, sizeof(patchable_gcc_nop)) &&
@@ -435,15 +445,10 @@ static void patch_code(struct mcount_dynamic_info *mdi, struct mcount_disasm_inf
 {
 	void *origin_code_addr;
 	unsigned char call_insn[] = { 0xe8, 0x00, 0x00, 0x00, 0x00 };
-	uint32_t target_addr = get_target_addr(mdi, info->addr);
+	uint32_t target_addr = get_target_addr(mdi, info->addr + info->orig_offset);
 
 	/* patch address */
-	origin_code_addr = (void *)info->addr;
-
-	if (info->has_intel_cet) {
-		origin_code_addr += ENDBR_INSN_SIZE;
-		target_addr = get_target_addr(mdi, info->addr + ENDBR_INSN_SIZE);
-	}
+	origin_code_addr = (void *)(info->addr + info->orig_offset);
 
 	/* build the instrumentation instruction */
 	memcpy(&call_insn[1], &target_addr, CALL_INSN_SIZE - 1);
@@ -509,11 +514,8 @@ static int patch_normal_func(struct mcount_dynamic_info *mdi, struct uftrace_sym
 	 *  | [Return   address] |
 	 *  ----------------------
 	 */
-	jmp_target = info.addr + info.orig_size;
-	if (info.has_intel_cet) {
-		jmp_target += ENDBR_INSN_SIZE;
-		call_offset += ENDBR_INSN_SIZE;
-	}
+	jmp_target = info.addr + info.orig_offset + info.orig_size;
+	call_offset += info.orig_offset;
 
 	memcpy(jmp_insn + CET_JMP_INSN_SIZE, &jmp_target, sizeof(jmp_target));
 
@@ -527,18 +529,18 @@ static int patch_normal_func(struct mcount_dynamic_info *mdi, struct uftrace_sym
 	return INSTRUMENT_SUCCESS;
 }
 
-static int unpatch_func(uint8_t *insn, char *name)
+static int unpatch_func(uint8_t *insn, char *name, unsigned size)
 {
 	uint8_t nop5[] = { 0x0f, 0x1f, 0x44, 0x00, 0x00 };
 	uint8_t nop6[] = { 0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00 };
 	uint8_t *nop_insn;
 	size_t nop_size;
 
-	if (*insn == 0xe8) {
+	if (size >= sizeof(nop5) && *insn == 0xe8) {
 		nop_insn = nop5;
 		nop_size = sizeof(nop5);
 	}
-	else if (insn[0] == 0xff && insn[1] == 0x15) {
+	else if (size >= sizeof(nop6) && insn[0] == 0xff && insn[1] == 0x15) {
 		nop_insn = nop6;
 		nop_size = sizeof(nop6);
 	}
@@ -555,9 +557,20 @@ static int unpatch_func(uint8_t *insn, char *name)
 
 static int unpatch_fentry_func(struct mcount_dynamic_info *mdi, struct uftrace_symbol *sym)
 {
-	uint64_t sym_addr = sym->addr + mdi->map->start;
+	uint8_t *insn = (void *)sym->addr + mdi->map->start;
+	unsigned size = sym->size;
 
-	return unpatch_func((void *)sym_addr, sym->name);
+	if (size < CALL_INSN_SIZE)
+		return INSTRUMENT_SKIPPED;
+
+	if (!memcmp(insn, endbr64, sizeof(endbr64))) {
+		if (size < sizeof(endbr64) + CALL_INSN_SIZE)
+			return INSTRUMENT_SKIPPED;
+		insn += sizeof(endbr64);
+		size -= sizeof(endbr64);
+	}
+
+	return unpatch_func(insn, sym->name, size);
 }
 
 static int cmp_loc(const void *a, const void *b)
@@ -581,7 +594,8 @@ static int unpatch_mcount_func(struct mcount_dynamic_info *mdi, struct uftrace_s
 
 		if (loc != NULL) {
 			uint8_t *insn = (uint8_t *)*loc;
-			return unpatch_func(insn + mdi->map->start, sym->name);
+			return unpatch_func(insn + mdi->map->start, sym->name,
+					    sym->addr + sym->size - *loc);
 		}
 	}
 
@@ -643,13 +657,12 @@ int mcount_unpatch_func(struct mcount_dynamic_info *mdi, struct uftrace_symbol *
 	return result;
 }
 
-static void revert_normal_func(struct mcount_dynamic_info *mdi, struct uftrace_symbol *sym,
-			       struct mcount_disasm_engine *disasm)
+static void revert_normal_func(struct mcount_dynamic_info *mdi, struct uftrace_symbol *sym)
 {
 	void *addr = (void *)(uintptr_t)sym->addr + mdi->map->start;
 	struct mcount_orig_insn *moi;
 
-	if (!memcmp(addr, endbr64, sizeof(endbr64)))
+	if (sym->size > sizeof(endbr64) + CALL_INSN_SIZE && !memcmp(addr, endbr64, sizeof(endbr64)))
 		addr += sizeof(endbr64);
 
 	moi = mcount_find_insn((uintptr_t)addr + CALL_INSN_SIZE);
@@ -667,7 +680,7 @@ void mcount_arch_dynamic_recover(struct mcount_dynamic_info *mdi,
 
 	list_for_each_entry_safe(badsym, tmp, &mdi->bad_syms, list) {
 		if (!badsym->reverted)
-			revert_normal_func(mdi, badsym->sym, disasm);
+			revert_normal_func(mdi, badsym->sym);
 
 		list_del(&badsym->list);
 		free(badsym);
@@ -676,7 +689,9 @@ void mcount_arch_dynamic_recover(struct mcount_dynamic_info *mdi,
 
 static bool addr_in_prologue(struct mcount_disasm_info *info, unsigned long addr)
 {
-	return info->addr <= addr && addr < (info->addr + info->orig_size);
+	unsigned long start = info->addr + info->orig_offset;
+
+	return start <= addr && addr < (start + info->orig_size);
 }
 
 int mcount_arch_branch_table_size(struct mcount_disasm_info *info)
@@ -745,3 +760,31 @@ void mcount_arch_patch_branch(struct mcount_disasm_info *info, struct mcount_ori
 		entry_offset += ARCH_BRANCH_ENTRY_SIZE;
 	}
 }
+
+#ifdef UNIT_TEST
+TEST_CASE(dynamic_x86_cet_prologue)
+{
+	struct mcount_disasm_info info = {
+		.addr = 0x1000,
+		.orig_offset = ENDBR_INSN_SIZE,
+		.orig_size = 7,
+		.nr_branch = 3,
+		.branch_info = {
+			{ .branch_target = 0x1000 }, /* endbr64 -> needs trampoline */
+			{ .branch_target = 0x1008 }, /* inside [+4, +11) -> in prologue */
+			{ .branch_target = 0x100b }, /* after prologue -> needs trampoline */
+		},
+	};
+
+	TEST_EQ(addr_in_prologue(&info, 0x1000), false);
+	TEST_EQ(addr_in_prologue(&info, 0x1003), false);
+	TEST_EQ(addr_in_prologue(&info, 0x1004), true);
+	TEST_EQ(addr_in_prologue(&info, 0x1008), true);
+	TEST_EQ(addr_in_prologue(&info, 0x100a), true);
+	TEST_EQ(addr_in_prologue(&info, 0x100b), false);
+
+	TEST_EQ(mcount_arch_branch_table_size(&info), 2 * ARCH_BRANCH_ENTRY_SIZE);
+
+	return TEST_OK;
+}
+#endif /* UNIT_TEST */

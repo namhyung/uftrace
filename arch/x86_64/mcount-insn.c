@@ -11,14 +11,6 @@
 #include <capstone/capstone.h>
 #include <capstone/platform.h>
 
-struct disasm_check_data {
-	uintptr_t addr;
-	uint32_t func_size;
-	uint32_t patch_size;
-	uint32_t copy_size;
-	uint32_t size;
-};
-
 void mcount_disasm_init(struct mcount_disasm_engine *disasm)
 {
 	if (cs_open(CS_ARCH_X86, CS_MODE_64, &disasm->engine) != CS_ERR_OK) {
@@ -97,6 +89,7 @@ static int handle_rel_jmp(cs_insn *insn, uint8_t insns[], struct mcount_dynamic_
 {
 	cs_x86 *x86 = &insn->detail->x86;
 	uint8_t relocated_insn[ARCH_TRAMPOLINE_SIZE] = {
+		0x3e,
 		0xff,
 		0x25,
 	};
@@ -125,8 +118,8 @@ static int handle_rel_jmp(cs_insn *insn, uint8_t insns[], struct mcount_dynamic_
 		if (strcmp(insn->mnemonic, "jmp") != 0)
 			goto out;
 
-		memcpy(insns, relocated_insn, JMP_INSN_SIZE);
-		memcpy(insns + JMP_INSN_SIZE, &target, sizeof(target));
+		memcpy(insns, relocated_insn, CET_JMP_INSN_SIZE);
+		memcpy(insns + CET_JMP_INSN_SIZE, &target, sizeof(target));
 
 		info->modified = true;
 		/*
@@ -136,7 +129,7 @@ static int handle_rel_jmp(cs_insn *insn, uint8_t insns[], struct mcount_dynamic_
 		if (info->orig_size + insn->size >= JMP32_INSN_SIZE)
 			info->has_jump = true;
 
-		return JMP_INSN_SIZE + sizeof(target);
+		return CET_JMP_INSN_SIZE + sizeof(target);
 	}
 	/* Jump relative 8 if condition is met (except JCXZ, JECXZ and JRCXZ) */
 	else if ((opcode & 0xF0) == 0x70) {
@@ -188,7 +181,7 @@ out:
  *  this function manipulate the instruction like below,
  *    CALL <target>
  *  to this.
- *    PUSH <PC>+6  (return address : 6 = sizeof JMP)
+ *    PUSH <PC>+7  (return address : 7 = sizeof JMP with NOTRACK prefix)
  *    JMP  <PC>+8  (target address : 8 = sizeof RETURN-ADDR)
  *    <RETURN-ADDR>
  *    <TARGET-ADDR>
@@ -200,9 +193,10 @@ static int handle_call(cs_insn *insn, uint8_t insns[], struct mcount_disasm_info
 	uint8_t push[6] = {
 		0xff,
 		0x35,
-		0x06,
+		CET_JMP_INSN_SIZE,
 	};
-	uint8_t jump[6] = {
+	uint8_t jump[CET_JMP_INSN_SIZE] = {
+		0x3e,
 		0xff,
 		0x25,
 		0x08,
@@ -217,9 +211,9 @@ static int handle_call(cs_insn *insn, uint8_t insns[], struct mcount_disasm_info
 	ret_addr = insn->address + insn->size;
 
 	memcpy(&insns[0], push, sizeof(push));
-	memcpy(&insns[6], jump, sizeof(jump));
-	memcpy(&insns[12], &ret_addr, sizeof(ret_addr));
-	memcpy(&insns[20], &target, sizeof(target));
+	memcpy(&insns[sizeof(push)], jump, sizeof(jump));
+	memcpy(&insns[sizeof(push) + sizeof(jump)], &ret_addr, sizeof(ret_addr));
+	memcpy(&insns[sizeof(push) + sizeof(jump) + sizeof(ret_addr)], &target, sizeof(target));
 
 	info->modified = true;
 	info->has_jump = true;
@@ -529,13 +523,11 @@ static bool check_unsupported(struct mcount_disasm_engine *disasm, cs_insn *insn
 	int i;
 	cs_x86 *x86;
 	cs_detail *detail = insn->detail;
-	unsigned long target;
+	unsigned long target, prolog_end;
 	bool jump = false;
 
 	if (detail == NULL)
 		return false;
-
-	detail = insn->detail;
 
 	/* assume there's no call into the middle of function */
 	for (i = 0; i < detail->groups_count; i++) {
@@ -545,6 +537,8 @@ static bool check_unsupported(struct mcount_disasm_engine *disasm, cs_insn *insn
 
 	if (!jump)
 		return true;
+
+	prolog_end = info->addr + info->orig_offset + info->orig_size;
 
 	x86 = &insn->detail->x86;
 	for (i = 0; i < x86->op_count; i++) {
@@ -556,7 +550,7 @@ static bool check_unsupported(struct mcount_disasm_engine *disasm, cs_insn *insn
 			target = op->imm;
 
 			/* disallow (back) jump to the prologue */
-			if (info->addr < target && target < info->addr + info->orig_size) {
+			if (info->addr < target && target < prolog_end) {
 				pr_dbg4("jump to prologue: addr=%lx, target=%lx\n",
 					insn->address - mdi->map->start, target - mdi->map->start);
 				return false;
@@ -589,7 +583,7 @@ int disasm_check_insns(struct mcount_disasm_engine *disasm, struct mcount_dynami
 	int status;
 	cs_insn *insn = NULL;
 	uint32_t count, i, size;
-	uint8_t endbr64[] = { 0xf3, 0x0f, 0x1e, 0xfa };
+	uint8_t endbr64[ENDBR_INSN_SIZE] = { 0xf3, 0x0f, 0x1e, 0xfa };
 	struct dynamic_bad_symbol *badsym;
 	unsigned long addr = info->addr;
 
@@ -609,14 +603,14 @@ int disasm_check_insns(struct mcount_disasm_engine *disasm, struct mcount_dynami
 		return INSTRUMENT_SKIPPED;
 
 	size = info->sym->size;
-	if (!memcmp((void *)info->addr, endbr64, sizeof(endbr64))) {
+	if (size >= sizeof(endbr64) && !memcmp((void *)info->addr, endbr64, sizeof(endbr64))) {
 		addr += sizeof(endbr64);
 		size -= sizeof(endbr64);
 
 		if (size <= CALL_INSN_SIZE)
 			return INSTRUMENT_SKIPPED;
 
-		info->has_intel_cet = true;
+		info->orig_offset = ENDBR_INSN_SIZE;
 	}
 
 	count = cs_disasm(disasm->engine, (void *)addr, size, addr, 0, &insn);
@@ -646,6 +640,11 @@ int disasm_check_insns(struct mcount_disasm_engine *disasm, struct mcount_dynami
 
 		if (info->orig_size >= CALL_INSN_SIZE)
 			break;
+	}
+
+	if (info->orig_size < CALL_INSN_SIZE) {
+		status = INSTRUMENT_FAILED;
+		goto out;
 	}
 
 	while (++i < count) {
@@ -778,12 +777,12 @@ TEST_CASE(dynamic_x86_handle_call)
 
 	pr_dbg("handling CALL instruction\n");
 	new_size = handle_call(insn, new_insns, &info);
-	TEST_EQ(new_size, 28);
+	TEST_EQ(new_size, 29);
 
 	cs_free(insn, count);
 
 	pr_dbg("checking modified instruction\n");
-	count = cs_disasm(disasm.engine, new_insns, 12 /* actual insn size */, CODEPAGE_BASE, 0,
+	count = cs_disasm(disasm.engine, new_insns, 13 /* actual insn size */, CODEPAGE_BASE, 0,
 			  &insn);
 	TEST_EQ(count, 2);
 
@@ -793,20 +792,21 @@ TEST_CASE(dynamic_x86_handle_call)
 	TEST_EQ(x86->op_count, 1);
 	TEST_EQ(x86->operands[0].type, X86_OP_MEM);
 	TEST_EQ(x86->operands[0].mem.base, X86_REG_RIP);
-	TEST_EQ(x86->operands[0].mem.disp, 6);
+	TEST_EQ(x86->operands[0].mem.disp, 7);
 
-	memcpy(&target, &new_insns[12], sizeof(target));
+	memcpy(&target, &new_insns[13], sizeof(target));
 	TEST_EQ(target, info.addr + CALL_INSN_SIZE);
 
 	TEST_EQ(insn[1].id, X86_INS_JMP);
 	TEST_EQ(insn[1].address, CODEPAGE_BASE + 6);
-	x86 = &insn[0].detail->x86;
+	TEST_EQ(insn[1].bytes[0], 0x3e);
+	x86 = &insn[1].detail->x86;
 	TEST_EQ(x86->op_count, 1);
 	TEST_EQ(x86->operands[0].type, X86_OP_MEM);
 	TEST_EQ(x86->operands[0].mem.base, X86_REG_RIP);
-	TEST_EQ(x86->operands[0].mem.disp, 6);
+	TEST_EQ(x86->operands[0].mem.disp, 8);
 
-	memcpy(&target, &new_insns[20], sizeof(target));
+	memcpy(&target, &new_insns[21], sizeof(target));
 	TEST_EQ(target, ORIGINAL_BASE + sym2.addr);
 
 	cs_free(insn, count);
@@ -859,23 +859,24 @@ TEST_CASE(dynamic_x86_handle_jmp)
 
 	pr_dbg("handling JMP instruction\n");
 	new_size = handle_rel_jmp(insn, new_insns, NULL, &info);
-	TEST_EQ(new_size, 14);
+	TEST_EQ(new_size, 15);
 
 	cs_free(insn, count);
 
 	pr_dbg("checking modified instruction\n");
-	count = cs_disasm(disasm.engine, new_insns, JMP_INSN_SIZE, CODEPAGE_BASE, 0, &insn);
+	count = cs_disasm(disasm.engine, new_insns, CET_JMP_INSN_SIZE, CODEPAGE_BASE, 0, &insn);
 	TEST_EQ(count, 1);
 
 	TEST_EQ(insn->id, X86_INS_JMP);
 	TEST_EQ(insn->address, CODEPAGE_BASE);
+	TEST_EQ(insn->bytes[0], 0x3e);
 	x86 = &insn->detail->x86;
 	TEST_EQ(x86->op_count, 1);
 	TEST_EQ(x86->operands[0].type, X86_OP_MEM);
 	TEST_EQ(x86->operands[0].mem.base, X86_REG_RIP);
 	TEST_EQ(x86->operands[0].mem.disp, 0);
 
-	memcpy(&target, &new_insns[6], sizeof(target));
+	memcpy(&target, &new_insns[CET_JMP_INSN_SIZE], sizeof(target));
 	TEST_EQ(target, info.addr + 0x10);
 
 	cs_free(insn, count);
@@ -894,23 +895,24 @@ TEST_CASE(dynamic_x86_handle_jmp)
 
 	pr_dbg("handling JMP instruction\n");
 	new_size = handle_rel_jmp(insn, new_insns, NULL, &info);
-	TEST_EQ(new_size, 14);
+	TEST_EQ(new_size, 15);
 
 	cs_free(insn, count);
 
 	pr_dbg("checking modified instruction\n");
-	count = cs_disasm(disasm.engine, new_insns, JMP_INSN_SIZE, CODEPAGE_BASE, 0, &insn);
+	count = cs_disasm(disasm.engine, new_insns, CET_JMP_INSN_SIZE, CODEPAGE_BASE, 0, &insn);
 	TEST_EQ(count, 1);
 
 	TEST_EQ(insn->id, X86_INS_JMP);
 	TEST_EQ(insn->address, CODEPAGE_BASE);
+	TEST_EQ(insn->bytes[0], 0x3e);
 	x86 = &insn->detail->x86;
 	TEST_EQ(x86->op_count, 1);
 	TEST_EQ(x86->operands[0].type, X86_OP_MEM);
 	TEST_EQ(x86->operands[0].mem.base, X86_REG_RIP);
 	TEST_EQ(x86->operands[0].mem.disp, 0);
 
-	memcpy(&target, &new_insns[6], sizeof(target));
+	memcpy(&target, &new_insns[CET_JMP_INSN_SIZE], sizeof(target));
 	TEST_EQ(target, info.addr + 0x10);
 
 	cs_free(insn, count);
@@ -1186,6 +1188,81 @@ TEST_CASE(dynamic_x86_handle_mov_load)
 	TEST_EQ(x86->operands[1].mem.disp, 0);
 
 	cs_free(insn, count);
+
+	mcount_disasm_finish(&disasm);
+
+	return TEST_OK;
+}
+
+TEST_CASE(dynamic_x86_cet_back_jump)
+{
+	/*
+	 *  0: f3 0f 1e fa    endbr64
+	 *  4: 53             push   %rbx
+	 *  5: 48 89 fb       mov    %rdi, %rbx
+	 *  8: 48 89 df       mov    %rbx, %rdi   (patched prologue is [+4, +11))
+	 *  b: 48 83 c3 04    add    $0x4, %rbx
+	 *  f: eb XX          jmp    <target>     (next IP = 0x11)
+	 * 11: 5b             pop    %rbx
+	 * 12: c3             ret
+	 */
+	uint8_t code[] = {
+		0xf3, 0x0f, 0x1e, 0xfa, 0x53, 0x48, 0x89, 0xfb, 0x48, 0x89,
+		0xdf, 0x48, 0x83, 0xc3, 0x04, 0xeb, 0xf7, 0x5b, 0xc3,
+	};
+	struct uftrace_symbol sym = {
+		.name = "foo",
+		.addr = 0,
+		.size = sizeof(code),
+	};
+	struct uftrace_module mod = {
+		.symtab = {
+			.sym = &sym,
+			.nr_sym = 1,
+		},
+	};
+	struct uftrace_mmap map = {
+		.start = (unsigned long)code,
+		.mod = &mod,
+	};
+	struct mcount_dynamic_info mdi = {
+		.map = &map,
+	};
+	struct mcount_disasm_engine disasm;
+	struct mcount_disasm_info info;
+
+	INIT_LIST_HEAD(&mdi.bad_syms);
+	mcount_disasm_init(&disasm);
+
+	/* 1. back jump to +0x8 (inside patched prologue [+4, +11)) -> must fail */
+	memset(&info, 0, sizeof(info));
+	info.sym = &sym;
+	info.addr = (unsigned long)code;
+	code[16] = (uint8_t)(0x8 - 0x11);
+	TEST_EQ(disasm_check_insns(&disasm, &mdi, &info), INSTRUMENT_FAILED);
+	TEST_EQ(info.orig_offset, ENDBR_INSN_SIZE);
+	TEST_EQ(info.orig_size, 7);
+
+	/* 2. back jump to +0x4 (start of patched call) -> must fail */
+	memset(&info, 0, sizeof(info));
+	info.sym = &sym;
+	info.addr = (unsigned long)code;
+	code[16] = (uint8_t)(0x4 - 0x11);
+	TEST_EQ(disasm_check_insns(&disasm, &mdi, &info), INSTRUMENT_FAILED);
+
+	/* 3. back jump to +0xb (right after patched prologue) -> allowed */
+	memset(&info, 0, sizeof(info));
+	info.sym = &sym;
+	info.addr = (unsigned long)code;
+	code[16] = (uint8_t)(0xb - 0x11);
+	TEST_EQ(disasm_check_insns(&disasm, &mdi, &info), INSTRUMENT_SUCCESS);
+
+	/* 4. back jump to +0x0 (self tail-call at endbr64) -> allowed */
+	memset(&info, 0, sizeof(info));
+	info.sym = &sym;
+	info.addr = (unsigned long)code;
+	code[16] = (uint8_t)(0x0 - 0x11);
+	TEST_EQ(disasm_check_insns(&disasm, &mdi, &info), INSTRUMENT_SUCCESS);
 
 	mcount_disasm_finish(&disasm);
 
