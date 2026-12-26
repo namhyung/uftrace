@@ -137,11 +137,11 @@ class TestBase:
     def set_keep(self, keep):
         self.keep = keep
 
-    def gen_port(self, start = 40000, end = 50000):
+    def gen_port(self, start = 10000, end = 30000):
         for port in random.sample(list(range(start, end + 1)), end - start + 1):
             try:
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                    s.bind(("localhost", port))
+                    s.bind(("", port))
                 self.port = port
                 return
             except OSError:

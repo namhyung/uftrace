@@ -2067,6 +2067,7 @@ static void write_symbol_files(struct writer_data *wd, struct uftrace_opts *opts
 after_save:
 	if (opts->host) {
 		int sock = wd->sock;
+		char dummy;
 
 		send_task_file(sock, opts->dirname);
 		send_map_files(sock, opts->dirname);
@@ -2082,6 +2083,9 @@ after_save:
 			send_log_file(sock, opts->logfile);
 
 		send_trace_end(sock);
+		/* wait for the receiver to finish processing and close the socket */
+		while (read(sock, &dummy, sizeof(dummy)) > 0)
+			continue;
 		close(sock);
 
 		remove_directory(opts->dirname);

@@ -68,4 +68,5 @@ class TestCase(TestBase):
 
     def postrun(self, ret):
         self.recv_p.terminate()
+        self.recv_p.wait()
         return ret
