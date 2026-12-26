@@ -58,8 +58,13 @@ int read_task_file(struct uftrace_session_link *sess, char *dirname, bool needs_
 		case UFTRACE_MSG_SESSION:
 			if (read_all(fd, &smsg, sizeof(smsg)) < 0)
 				goto out;
+			if (smsg.namelen < 0 || smsg.namelen >= (int)sizeof(buf)) {
+				pr_dbg("invalid session name length: %d\n", smsg.namelen);
+				goto out;
+			}
 			if (read_all(fd, buf, smsg.namelen) < 0)
 				goto out;
+			buf[smsg.namelen] = '\0';
 			if (smsg.namelen % 8 && read_all(fd, pad, 8 - (smsg.namelen % 8)) < 0)
 				goto out;
 
