@@ -838,6 +838,7 @@ TEST_CASE(recv_command)
 
 	send_trace_end(fds[0]);
 	handle_client_sock(&ev, efd, &opts);
+	TEST_EQ(read(fds[0], buf, 1), 0);
 	close(fds[0]);
 
 	pr_dbg("verify received files and contents\n");

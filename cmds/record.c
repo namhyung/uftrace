@@ -2067,6 +2067,12 @@ static void write_symbol_files(struct writer_data *wd, struct uftrace_opts *opts
 after_save:
 	if (opts->host) {
 		int sock = wd->sock;
+		struct pollfd pfd = {
+			.fd = sock,
+			.events = POLLIN,
+		};
+		char dummy;
+		int ret;
 
 		send_task_file(sock, opts->dirname);
 		send_map_files(sock, opts->dirname);
@@ -2082,6 +2088,18 @@ after_save:
 			send_log_file(sock, opts->logfile);
 
 		send_trace_end(sock);
+
+		/* wait for the receiver to finish processing and close the socket */
+		while (true) {
+			ret = poll(&pfd, 1, 10000);
+			if (ret <= 0) {
+				if (ret == 0)
+					pr_dbg("timed out waiting for receiver to close socket\n");
+				break;
+			}
+			if (read(sock, &dummy, sizeof(dummy)) <= 0)
+				break;
+		}
 		close(sock);
 
 		remove_directory(opts->dirname);
