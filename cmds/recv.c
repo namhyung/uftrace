@@ -38,7 +38,7 @@ static int server_socket(struct uftrace_opts *opts)
 		.sin_port	= htons(opts->port),
 	};
 
-	sock = socket(AF_INET, SOCK_STREAM, 0);
+	sock = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	if (sock < 0)
 		pr_err("socket creation failed");
 
@@ -113,7 +113,7 @@ int setup_client_socket(struct uftrace_opts *opts)
 	addr.sin_addr = ((struct sockaddr_in *)results->ai_addr)->sin_addr;
 	freeaddrinfo(results);
 
-	sock = socket(hints.ai_family, hints.ai_socktype, 0);
+	sock = socket(hints.ai_family, hints.ai_socktype | SOCK_CLOEXEC, 0);
 	if (sock < 0)
 		pr_err("socket create failed");
 
@@ -646,7 +646,7 @@ static void handle_server_sock(struct epoll_event *ev, int efd)
 	socklen_t len = sizeof(addr);
 	char hbuf[NI_MAXHOST];
 
-	client = accept(sock, (struct sockaddr *)&addr, &len);
+	client = accept4(sock, (struct sockaddr *)&addr, &len, SOCK_CLOEXEC);
 	if (client < 0)
 		pr_err("socket accept failed");
 
@@ -838,6 +838,7 @@ TEST_CASE(recv_command)
 
 	send_trace_end(fds[0]);
 	handle_client_sock(&ev, efd, &opts);
+	TEST_EQ(read(fds[0], buf, 1), 0);
 	close(fds[0]);
 
 	pr_dbg("verify received files and contents\n");
