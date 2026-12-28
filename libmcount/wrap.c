@@ -450,28 +450,56 @@ static bool extract_origin_dir(char *path)
 
 static bool get_caller_path(void *caller, char *buf, size_t size)
 {
+	struct mcount_thread_data *mtdp;
 	const char *mod_name = NULL;
 	Dl_info dli;
 
-	if (dladdr(caller, &dli) == 0)
-		return false;
+	if (plthook_return_fn && caller == (void *)plthook_return_fn) {
+		mtdp = get_thread_data();
+		if (!check_thread_data(mtdp) && mtdp->idx > 0) {
+			struct mcount_ret_stack *rstack = &mtdp->rstack[mtdp->idx - 1];
+
+			if (rstack->dyn_idx != MCOUNT_INVALID_DYNIDX && rstack->pd &&
+			    rstack->pd->mod_name)
+				mod_name = rstack->pd->mod_name;
+			else if (rstack->parent_ip && rstack->parent_ip != mcount_return_fn &&
+				 rstack->parent_ip != plthook_return_fn)
+				caller = (void *)rstack->parent_ip;
+		}
+	}
+	else if (mcount_return_fn && caller == (void *)mcount_return_fn) {
+		mtdp = get_thread_data();
+		if (!check_thread_data(mtdp) && mtdp->idx > 0) {
+			struct mcount_ret_stack *rstack = &mtdp->rstack[mtdp->idx - 1];
+
+			if (rstack->child_ip)
+				caller = (void *)rstack->child_ip;
+		}
+	}
+
+	if (mod_name == NULL) {
+		if (dladdr(caller, &dli) == 0)
+			return false;
 
 #ifdef LIBMCOUNT
-	/* skip if called internally from libmcount itself */
-	{
-		Dl_info self_dli;
+		/* skip if called internally from libmcount itself */
+		{
+			Dl_info self_dli;
 
-		if (dladdr((void *)dlopen, &self_dli) != 0 && self_dli.dli_fbase == dli.dli_fbase)
-			return false;
-	}
+			if (dladdr((void *)dlopen, &self_dli) != 0 &&
+			    self_dli.dli_fbase == dli.dli_fbase)
+				return false;
+		}
 #endif
 
-	if (mcount_sym_info.exec_map && (unsigned long)caller >= mcount_sym_info.exec_map->start &&
-	    (unsigned long)caller < mcount_sym_info.exec_map->end) {
-		mod_name = mcount_exename;
-	}
-	else if (dli.dli_fname && dli.dli_fname[0] != '\0') {
-		mod_name = dli.dli_fname;
+		if (mcount_sym_info.exec_map &&
+		    (unsigned long)caller >= mcount_sym_info.exec_map->start &&
+		    (unsigned long)caller < mcount_sym_info.exec_map->end) {
+			mod_name = mcount_exename;
+		}
+		else if (dli.dli_fname && dli.dli_fname[0] != '\0') {
+			mod_name = dli.dli_fname;
+		}
 	}
 
 	if (mod_name == NULL || mod_name[0] == '\0')
