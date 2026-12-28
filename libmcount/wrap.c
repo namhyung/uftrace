@@ -1,8 +1,10 @@
 #include <dlfcn.h>
+#include <errno.h>
 #include <link.h>
 #include <pthread.h>
 #include <spawn.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -306,6 +308,262 @@ static int (*real_execvpe)(const char *file, char *const argv[], char *const env
 static int (*real_fexecve)(int fd, char *const argv[], char *const envp[]);
 static int (*real_close)(int fd);
 
+static char *get_dso_search_path(const char *filename)
+{
+	struct uftrace_elf_data elf;
+	struct uftrace_elf_iter iter;
+	char *rpath = NULL;
+	char *runpath = NULL;
+	bool found_dynamic = false;
+
+	if (elf_init(filename, &elf) < 0)
+		return NULL;
+
+	memset(&iter, 0, sizeof(iter));
+	elf_for_each_shdr(&elf, &iter) {
+		if (iter.shdr.sh_type == SHT_DYNAMIC) {
+			found_dynamic = true;
+			break;
+		}
+	}
+
+	if (!found_dynamic || iter.shdr.sh_entsize == 0) {
+		elf_finish(&elf);
+		return NULL;
+	}
+
+	elf_for_each_dynamic(&elf, &iter) {
+		const char *path;
+
+		if (iter.dyn.d_tag == DT_RUNPATH) {
+			path = elf_get_name(&elf, &iter, iter.dyn.d_un.d_ptr);
+			if (path) {
+				free(runpath);
+				runpath = xstrdup(path);
+			}
+		}
+		else if (iter.dyn.d_tag == DT_RPATH) {
+			path = elf_get_name(&elf, &iter, iter.dyn.d_un.d_ptr);
+			if (path) {
+				free(rpath);
+				rpath = xstrdup(path);
+			}
+		}
+	}
+
+	elf_finish(&elf);
+
+	if (runpath) {
+		free(rpath);
+		return runpath;
+	}
+
+	return rpath;
+}
+
+static char *get_dso_search_path_guarded(const char *filename)
+{
+	struct mcount_thread_data *mtdp;
+	bool guarded = false;
+	char *path_list;
+
+	mtdp = get_thread_data();
+	if (!check_thread_data(mtdp) && !mcount_should_stop())
+		guarded = mcount_guard_recursion(mtdp);
+
+	path_list = get_dso_search_path(filename);
+
+	if (guarded)
+		mcount_unguard_recursion(mtdp);
+
+	return path_list;
+}
+
+static size_t match_origin_token(const char *p)
+{
+	if (!strncmp(p, "${ORIGIN}", 9))
+		return 9;
+	if (!strncmp(p, "$ORIGIN", 7) && (p[7] == '\0' || p[7] == '/' || p[7] == ':'))
+		return 7;
+	return 0;
+}
+
+static char *expand_origin_token(const char *path, const char *origin)
+{
+	size_t origin_len = strlen(origin);
+	size_t out_len = 0;
+	const char *p;
+	char *expanded;
+	char *dst;
+
+	for (p = path; *p;) {
+		size_t tok_len = match_origin_token(p);
+
+		if (tok_len > 0) {
+			out_len += origin_len;
+			p += tok_len;
+			if (origin_len == 1 && origin[0] == '/' && *p == '/')
+				p++;
+		}
+		else {
+			out_len++;
+			p++;
+		}
+	}
+
+	expanded = xmalloc(out_len + 1);
+	dst = expanded;
+
+	for (p = path; *p;) {
+		size_t tok_len = match_origin_token(p);
+
+		if (tok_len > 0) {
+			memcpy(dst, origin, origin_len);
+			dst += origin_len;
+			p += tok_len;
+			if (origin_len == 1 && origin[0] == '/' && *p == '/')
+				p++;
+		}
+		else {
+			*dst++ = *p++;
+		}
+	}
+	*dst = '\0';
+
+	return expanded;
+}
+
+static bool extract_origin_dir(char *path)
+{
+	char *slash = strrchr(path, '/');
+
+	if (slash == NULL)
+		return false;
+
+	if (slash == path)
+		path[1] = '\0';
+	else
+		*slash = '\0';
+
+	return true;
+}
+
+static bool get_caller_path(void *caller, char *buf, size_t size)
+{
+	const char *mod_name = NULL;
+	Dl_info dli;
+
+	if (dladdr(caller, &dli) == 0)
+		return false;
+
+#ifdef LIBMCOUNT
+	/* skip if called internally from libmcount itself */
+	{
+		Dl_info self_dli;
+
+		if (dladdr((void *)dlopen, &self_dli) != 0 && self_dli.dli_fbase == dli.dli_fbase)
+			return false;
+	}
+#endif
+
+	if (mcount_sym_info.exec_map && (unsigned long)caller >= mcount_sym_info.exec_map->start &&
+	    (unsigned long)caller < mcount_sym_info.exec_map->end) {
+		mod_name = mcount_exename;
+	}
+	else if (dli.dli_fname && dli.dli_fname[0] != '\0') {
+		mod_name = dli.dli_fname;
+	}
+
+	if (mod_name == NULL || mod_name[0] == '\0')
+		return false;
+
+	if (realpath(mod_name, buf) != NULL)
+		return true;
+
+	/*
+	 * If dladdr() returned argv[0] (e.g. executed via PATH or after
+	 * chdir()), fall back to mcount_exename when caller matches the
+	 * main executable.
+	 */
+	if (mcount_exename &&
+	    !strcmp(uftrace_basename(mod_name), uftrace_basename(mcount_exename))) {
+		snprintf(buf, size, "%s", mcount_exename);
+		return true;
+	}
+
+	snprintf(buf, size, "%s", mod_name);
+	return true;
+}
+
+static void *try_dlopen_search_path(const char *filename, int flags, char *path_list,
+				    const char *origin, char **resolved_name)
+{
+	char *cursor = path_list;
+	char *entry;
+	void *ret = NULL;
+
+	if (path_list == NULL || path_list[0] == '\0')
+		return NULL;
+
+	while ((entry = strsep(&cursor, ":")) != NULL) {
+		char *expanded;
+		char *pathname;
+		struct stat st;
+		size_t len;
+
+		if (entry[0] == '\0')
+			entry = ".";
+
+		expanded = expand_origin_token(entry, origin);
+		len = strlen(expanded);
+		if (len > 0 && expanded[len - 1] == '/')
+			xasprintf(&pathname, "%s%s", expanded, filename);
+		else
+			xasprintf(&pathname, "%s/%s", expanded, filename);
+		free(expanded);
+
+		if (stat(pathname, &st) == 0 && S_ISREG(st.st_mode)) {
+			ret = real_dlopen(pathname, flags);
+			if (ret) {
+				*resolved_name = pathname;
+				break;
+			}
+		}
+
+		free(pathname);
+	}
+
+	return ret;
+}
+
+static void *retry_dlopen_with_caller_runpath(const char *filename, int flags, void *caller,
+					      char **resolved_name)
+{
+	char caller_path[PATH_MAX];
+	char *path_list = NULL;
+	int saved_errno = errno;
+	void *ret = NULL;
+
+	if (filename == NULL || filename[0] == '\0' || strchr(filename, '/'))
+		return NULL;
+
+	if (!get_caller_path(caller, caller_path, sizeof(caller_path)))
+		goto out;
+
+	path_list = get_dso_search_path_guarded(caller_path);
+	if (path_list) {
+		if (extract_origin_dir(caller_path))
+			ret = try_dlopen_search_path(filename, flags, path_list, caller_path,
+						     resolved_name);
+		free(path_list);
+	}
+
+out:
+	if (ret == NULL)
+		errno = saved_errno;
+	return ret;
+}
+
 void mcount_hook_functions(void)
 {
 	real_backtrace = dlsym(RTLD_NEXT, "backtrace");
@@ -505,7 +763,9 @@ __visible_default void *dlopen(const char *filename, int flags)
 		.timestamp = mcount_gettime(),
 		.filename = filename,
 	};
+	char *resolved_name = NULL;
 	void *ret;
+	void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
 
 	/*
 	 * get timestamp before calling dlopen() so that
@@ -517,10 +777,18 @@ __visible_default void *dlopen(const char *filename, int flags)
 		mcount_hook_functions();
 
 	ret = real_dlopen(filename, flags);
+	if (ret == NULL && filename != NULL) {
+		ret = retry_dlopen_with_caller_runpath(filename, flags, caller, &resolved_name);
+		if (ret) {
+			/* clear error from the failed initial real_dlopen() */
+			dlerror();
+			data.filename = resolved_name;
+		}
+	}
 
 	if (filename == NULL)
 		return ret;
-	pr_dbg("%s is called for '%s'\n", __func__, filename);
+	pr_dbg("%s is called for '%s'\n", __func__, data.filename);
 
 	if (ret == NULL)
 		return NULL;
@@ -528,12 +796,16 @@ __visible_default void *dlopen(const char *filename, int flags)
 	mtdp = get_thread_data();
 	if (unlikely(check_thread_data(mtdp))) {
 		mtdp = mcount_prepare();
-		if (mtdp == NULL)
+		if (mtdp == NULL) {
+			free(resolved_name);
 			return ret;
+		}
 	}
 	else {
-		if (!mcount_guard_recursion(mtdp))
+		if (!mcount_guard_recursion(mtdp)) {
+			free(resolved_name);
 			return ret;
+		}
 	}
 
 	data.mtdp = mtdp;
@@ -544,6 +816,7 @@ __visible_default void *dlopen(const char *filename, int flags)
 		swap_triggers(&mcount_triggers, data.triggers);
 
 	mcount_unguard_recursion(mtdp);
+	free(resolved_name);
 	return ret;
 }
 
@@ -750,6 +1023,79 @@ TEST_CASE(mcount_env_check)
 		free(uftrace_envp[i]);
 	free(uftrace_envp);
 	free(new_envp);
+
+	return TEST_OK;
+}
+
+TEST_CASE(mcount_wrap_origin)
+{
+	char *res;
+	char buf[64];
+
+	pr_dbg("testing $ORIGIN and ${ORIGIN} expansion\n");
+
+	res = expand_origin_token("$ORIGIN", "/opt/app");
+	TEST_STREQ(res, "/opt/app");
+	free(res);
+
+	res = expand_origin_token("$ORIGIN/lib", "/opt/app");
+	TEST_STREQ(res, "/opt/app/lib");
+	free(res);
+
+	res = expand_origin_token("${ORIGIN}/../lib", "/opt/app/bin");
+	TEST_STREQ(res, "/opt/app/bin/../lib");
+	free(res);
+
+	/* $ORIGIN without braces must end at '/', ':', or NUL */
+	res = expand_origin_token("/opt/$ORIGINAL/lib", "/opt/app");
+	TEST_STREQ(res, "/opt/$ORIGINAL/lib");
+	free(res);
+
+	res = expand_origin_token("${ORIGIN}foo", "/opt/app");
+	TEST_STREQ(res, "/opt/appfoo");
+	free(res);
+
+	res = expand_origin_token("$ORIGIN/a/$ORIGIN/b", "/opt");
+	TEST_STREQ(res, "/opt/a//opt/b");
+	free(res);
+
+	res = expand_origin_token("$ORIGIN/lib", "/");
+	TEST_STREQ(res, "/lib");
+	free(res);
+
+	res = expand_origin_token("$ORIGIN", "/");
+	TEST_STREQ(res, "/");
+	free(res);
+
+	res = expand_origin_token("/usr/local/lib", "/opt/app");
+	TEST_STREQ(res, "/usr/local/lib");
+	free(res);
+
+	strcpy(buf, "/opt/app/libfoo.so");
+	TEST_EQ(extract_origin_dir(buf), true);
+	TEST_STREQ(buf, "/opt/app");
+
+	strcpy(buf, "/libfoo.so");
+	TEST_EQ(extract_origin_dir(buf), true);
+	TEST_STREQ(buf, "/");
+
+	strcpy(buf, "libfoo.so");
+	TEST_EQ(extract_origin_dir(buf), false);
+
+	return TEST_OK;
+}
+
+TEST_CASE(mcount_wrap_search_path)
+{
+	char *path;
+
+	pr_dbg("testing get_dso_search_path() error and normal handling\n");
+
+	path = get_dso_search_path("/nonexistent/uftrace/path.so");
+	TEST_EQ(path, NULL);
+
+	path = get_dso_search_path("/proc/self/exe");
+	free(path);
 
 	return TEST_OK;
 }
