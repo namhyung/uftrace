@@ -522,6 +522,9 @@ __visible_default void *dlopen(const char *filename, int flags)
 		return ret;
 	pr_dbg("%s is called for '%s'\n", __func__, filename);
 
+	if (ret == NULL)
+		return NULL;
+
 	mtdp = get_thread_data();
 	if (unlikely(check_thread_data(mtdp))) {
 		mtdp = mcount_prepare();
