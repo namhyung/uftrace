@@ -388,6 +388,17 @@ static size_t match_origin_token(const char *p)
 	return 0;
 }
 
+static bool has_origin_token(const char *path)
+{
+	const char *p;
+
+	for (p = path; *p; p++) {
+		if (*p == '$' && match_origin_token(p) > 0)
+			return true;
+	}
+	return false;
+}
+
 static char *expand_origin_token(const char *path, const char *origin)
 {
 	size_t origin_len = strlen(origin);
@@ -572,8 +583,29 @@ static void *retry_dlopen_with_caller_runpath(const char *filename, int flags, v
 	int saved_errno = errno;
 	void *ret = NULL;
 
-	if (filename == NULL || filename[0] == '\0' || strchr(filename, '/'))
+	if (filename == NULL || filename[0] == '\0')
 		return NULL;
+
+	if (strchr(filename, '/')) {
+		char *pathname;
+
+		if (!has_origin_token(filename))
+			return NULL;
+
+		if (!get_caller_path(caller, caller_path, sizeof(caller_path)))
+			goto out;
+
+		if (!extract_origin_dir(caller_path))
+			goto out;
+
+		pathname = expand_origin_token(filename, caller_path);
+		ret = real_dlopen(pathname, flags);
+		if (ret)
+			*resolved_name = pathname;
+		else
+			free(pathname);
+		goto out;
+	}
 
 	if (!get_caller_path(caller, caller_path, sizeof(caller_path)))
 		goto out;
@@ -1098,6 +1130,11 @@ TEST_CASE(mcount_wrap_origin)
 	res = expand_origin_token("/usr/local/lib", "/opt/app");
 	TEST_STREQ(res, "/usr/local/lib");
 	free(res);
+
+	TEST_EQ(has_origin_token("$ORIGIN/libfoo.so"), true);
+	TEST_EQ(has_origin_token("${ORIGIN}/libfoo.so"), true);
+	TEST_EQ(has_origin_token("$ORIGINAL/libfoo.so"), false);
+	TEST_EQ(has_origin_token("/usr/lib/libfoo.so"), false);
 
 	strcpy(buf, "/opt/app/libfoo.so");
 	TEST_EQ(extract_origin_dir(buf), true);
