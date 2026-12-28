@@ -308,13 +308,16 @@ static int (*real_execvpe)(const char *file, char *const argv[], char *const env
 static int (*real_fexecve)(int fd, char *const argv[], char *const envp[]);
 static int (*real_close)(int fd);
 
-static char *get_dso_search_path(const char *filename)
+static char *get_dso_search_path(const char *filename, bool *is_rpath)
 {
 	struct uftrace_elf_data elf;
 	struct uftrace_elf_iter iter;
 	char *rpath = NULL;
 	char *runpath = NULL;
 	bool found_dynamic = false;
+
+	if (is_rpath)
+		*is_rpath = false;
 
 	if (elf_init(filename, &elf) < 0)
 		return NULL;
@@ -358,10 +361,13 @@ static char *get_dso_search_path(const char *filename)
 		return runpath;
 	}
 
+	if (rpath && is_rpath)
+		*is_rpath = true;
+
 	return rpath;
 }
 
-static char *get_dso_search_path_guarded(const char *filename)
+static char *get_dso_search_path_guarded(const char *filename, bool *is_rpath)
 {
 	struct mcount_thread_data *mtdp;
 	bool guarded = false;
@@ -371,7 +377,7 @@ static char *get_dso_search_path_guarded(const char *filename)
 	if (!check_thread_data(mtdp) && !mcount_should_stop())
 		guarded = mcount_guard_recursion(mtdp);
 
-	path_list = get_dso_search_path(filename);
+	path_list = get_dso_search_path(filename, is_rpath);
 
 	if (guarded)
 		mcount_unguard_recursion(mtdp);
@@ -580,6 +586,9 @@ static void *retry_dlopen_with_caller_runpath(const char *filename, int flags, v
 {
 	char caller_path[PATH_MAX];
 	char *path_list = NULL;
+	bool is_rpath = false;
+	bool is_main_exe = false;
+	bool had_path = false;
 	int saved_errno = errno;
 	void *ret = NULL;
 
@@ -610,11 +619,33 @@ static void *retry_dlopen_with_caller_runpath(const char *filename, int flags, v
 	if (!get_caller_path(caller, caller_path, sizeof(caller_path)))
 		goto out;
 
-	path_list = get_dso_search_path_guarded(caller_path);
+	is_main_exe = mcount_exename && !strcmp(caller_path, mcount_exename);
+
+	path_list = get_dso_search_path_guarded(caller_path, &is_rpath);
 	if (path_list) {
+		had_path = true;
 		if (extract_origin_dir(caller_path))
 			ret = try_dlopen_search_path(filename, flags, path_list, caller_path,
 						     resolved_name);
+		free(path_list);
+	}
+
+	/*
+	 * Unlike DT_RUNPATH, DT_RPATH on the main executable is inherited by
+	 * loaded shared libraries unless the caller defines DT_RUNPATH.
+	 */
+	if (ret == NULL && !is_main_exe && mcount_exename && (!had_path || is_rpath)) {
+		bool exe_is_rpath = false;
+
+		path_list = get_dso_search_path_guarded(mcount_exename, &exe_is_rpath);
+		if (path_list && exe_is_rpath) {
+			if (realpath(mcount_exename, caller_path) == NULL)
+				snprintf(caller_path, sizeof(caller_path), "%s", mcount_exename);
+
+			if (extract_origin_dir(caller_path))
+				ret = try_dlopen_search_path(filename, flags, path_list,
+							     caller_path, resolved_name);
+		}
 		free(path_list);
 	}
 
@@ -1153,13 +1184,15 @@ TEST_CASE(mcount_wrap_origin)
 TEST_CASE(mcount_wrap_search_path)
 {
 	char *path;
+	bool is_rpath = true;
 
 	pr_dbg("testing get_dso_search_path() error and normal handling\n");
 
-	path = get_dso_search_path("/nonexistent/uftrace/path.so");
+	path = get_dso_search_path("/nonexistent/uftrace/path.so", &is_rpath);
 	TEST_EQ(path, NULL);
+	TEST_EQ(is_rpath, false);
 
-	path = get_dso_search_path("/proc/self/exe");
+	path = get_dso_search_path("/proc/self/exe", &is_rpath);
 	free(path);
 
 	return TEST_OK;
