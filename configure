@@ -239,34 +239,10 @@ print_feature()
     printf "...%15s: [ ${onoff} ] - %s\n" "${item}" "${description}"
 }
 
-print_feature2()
-{
-    item=$1
-    file1=$2
-    file2=$3
-    description=$4
-
-    if [ -t 1 -a "$TERM" != "dumb" ]; then
-        # use colored output only when stdout is tty
-        if [ -f ${objdir}/check-deps/${file1} -o -f ${objdir}/check-deps/${file2} ]; then
-            onoff="\033[32mon \033[0m"
-        else
-            onoff="\033[91mOFF\033[0m"
-        fi
-    else
-        if [ -f ${objdir}/check-deps/${file} ]; then
-            onoff="on "
-        else
-            onoff="OFF"
-        fi
-    fi
-    printf "...%15s: [ ${onoff} ] - %s\n" "${item}" "${description}"
-}
-
 printf "...%15s: %s\n" "prefix" "${prefix}"
 print_feature "libelf" "have_libelf" "more flexible ELF data handling"
 print_feature "libdw" "have_libdw" "DWARF debug info support"
-print_feature2 "libpython" "have_libpython2.7" "have_libpython3" "python tracing & scripting support"
+print_feature "libpython" "have_libpython3" "python tracing & scripting support"
 print_feature "libluajit" "have_libluajit" "luajit scripting support"
 print_feature "libncursesw" "have_libncurses" "TUI support"
 print_feature "cxa_demangle" "cxa_demangle" "full demangler support with libstdc++"

@@ -31,9 +31,6 @@ struct uftrace_py_state {
 	PyObject *trace_func;
 };
 
-/* pointer to python tracing function (for libpython2.7) */
-static PyObject *uftrace_func __maybe_unused;
-
 /* RB tree of python_symbol to map code object to address */
 static struct rb_root code_tree = RB_ROOT;
 
@@ -301,6 +298,9 @@ static void write_symtab(const char *dirname)
 	void *buf = (void *)symtab;
 	unsigned len;
 
+	if (symtab == NULL)
+		return;
+
 	xasprintf(&filename, "%s/%s.sym", dirname, UFTRACE_PYTHON_SYMTAB_NAME);
 
 	fp = fopen(filename, "w");
@@ -339,6 +339,7 @@ static void write_symtab(const char *dirname)
 	fclose(fp);
 
 	munmap(symtab, uftrace_symtab_size);
+	symtab = NULL;
 	close(uftrace_shmem_fd);
 	uftrace_shmem_unlink(uftrace_shmem_name);
 }
@@ -421,6 +422,9 @@ static void write_dbginfo(const char *dirname)
 	void *buf = (void *)dbg_info;
 	unsigned len = 0;
 
+	if (dbg_info == NULL)
+		return;
+
 	xasprintf(&filename, "%s/%s.dbg", dirname, UFTRACE_PYTHON_SYMTAB_NAME);
 
 	fp = fopen(filename, "w");
@@ -457,6 +461,7 @@ static void write_dbginfo(const char *dirname)
 	fclose(fp);
 
 	munmap(dbg_info, uftrace_dbginfo_size);
+	dbg_info = NULL;
 	close(uftrace_shmem_dbg_fd);
 	uftrace_shmem_unlink(uftrace_shmem_dbg_name);
 }
@@ -655,8 +660,6 @@ static void init_uftrace(void)
 /* due to Python API usage, we need to exclude this part for unit testing. */
 #ifndef UNIT_TEST
 
-#ifdef HAVE_LIBPYTHON3
-
 /* this is called during GC traversal */
 static int uftrace_py_traverse(PyObject *m, visitproc visit, void *arg)
 {
@@ -739,46 +742,6 @@ PyMODINIT_FUNC PyInit_uftrace_python(void)
 	return m;
 }
 
-#else /* HAVE_LIBPYTHON2 */
-
-/* the name should be 'init' + <module name> */
-PyMODINIT_FUNC inituftrace_python(void)
-{
-	PyObject *m, *d;
-
-	outfp = stdout;
-	logfp = stdout;
-
-	m = Py_InitModule(UFTRACE_PYTHON_MODULE_NAME, uftrace_py_methods);
-	if (m == NULL)
-		return;
-
-	d = PyModule_GetDict(m);
-
-	/* keep the pointer to trace function as it's used as a return value */
-	uftrace_func = PyDict_GetItemString(d, "trace");
-
-	init_uftrace();
-}
-
-static PyObject *get_trace_function(void)
-{
-	Py_INCREF(uftrace_func);
-	return uftrace_func;
-}
-
-static bool is_string_type(PyObject *str)
-{
-	return PyString_Check(str);
-}
-
-static char *get_c_string(PyObject *str)
-{
-	return (char *)PyString_AsString(str);
-}
-
-#endif /* HAVE_LIBPYTHON2 */
-
 static char *get_python_funcname(PyObject *frame, PyObject *code, bool *is_main)
 {
 	PyObject *name, *global;
@@ -820,21 +783,25 @@ static char *get_python_funcname(PyObject *frame, PyObject *code, bool *is_main)
 static char *get_c_funcname(PyObject *frame, PyObject *code)
 {
 	PyObject *name, *mod;
-	PyCFunctionObject *cfunc;
 	char *func_name = NULL;
 
 	if (!PyCFunction_Check(code))
 		return NULL;
-
-	cfunc = (void *)code;
 
 	if (PyObject_HasAttrString(code, "__qualname__"))
 		name = PyObject_GetAttrString(code, "__qualname__");
 	else
 		name = PyObject_GetAttrString(code, "__name__");
 
+	if (name == NULL) {
+		PyErr_Clear();
+		return NULL;
+	}
+
 	/* prepend module name if available */
-	mod = cfunc->m_module;
+	mod = PyObject_GetAttrString(code, "__module__");
+	if (mod == NULL)
+		PyErr_Clear();
 
 	if (mod && is_string_type(mod))
 		xasprintf(&func_name, "%s.%s", get_c_string(mod), get_c_string(name));
@@ -843,7 +810,8 @@ static char *get_c_funcname(PyObject *frame, PyObject *code)
 	else
 		xasprintf(&func_name, "%s.%s", "builtins", get_c_string(name));
 
-	Py_XDECREF(name);
+	Py_XDECREF(mod);
+	Py_DECREF(name);
 	return func_name;
 }
 
@@ -852,8 +820,8 @@ static struct uftrace_python_symbol *convert_function_addr(PyObject *frame, PyOb
 {
 	struct rb_node *parent = NULL;
 	struct rb_node **p = &code_tree.rb_node;
-	struct uftrace_python_symbol *iter, *new_sym;
-	PyObject *code;
+	struct uftrace_python_symbol *iter, *new_sym = NULL;
+	PyObject *code, *file_obj = NULL;
 	const char *file_name = NULL;
 	char *func_name;
 	bool is_main = false;
@@ -874,11 +842,8 @@ static struct uftrace_python_symbol *convert_function_addr(PyObject *frame, PyOb
 	else
 		func_name = get_c_funcname(frame, code);
 
-	/* code is not used anymore */
-	Py_DECREF(code);
-
 	if (func_name == NULL)
-		return NULL;
+		goto out;
 
 	while (*p) {
 		parent = *p;
@@ -888,7 +853,8 @@ static struct uftrace_python_symbol *convert_function_addr(PyObject *frame, PyOb
 		cmp = strcmp(iter->name, func_name);
 		if (cmp == 0) {
 			free(func_name);
-			return iter;
+			new_sym = iter;
+			goto out;
 		}
 		if (cmp < 0)
 			p = &parent->rb_left;
@@ -897,15 +863,15 @@ static struct uftrace_python_symbol *convert_function_addr(PyObject *frame, PyOb
 	}
 
 	if (main_dir && PyObject_HasAttrString(code, "co_filename")) {
-		PyObject *obj;
+		file_obj = PyObject_GetAttrString(code, "co_filename");
+		if (file_obj) {
+			file_name = get_c_string(file_obj);
 
-		obj = PyObject_GetAttrString(code, "co_filename");
-		file_name = get_c_string(obj);
-		Py_DECREF(obj);
-
-		/* check if this function is from the same directory as the main script */
-		if (!strncmp(file_name, main_dir, main_dir_len) && file_name[main_dir_len] == '/')
-			is_main = true;
+			/* check if this function is from the same directory as the main script */
+			if (file_name && !strncmp(file_name, main_dir, main_dir_len) &&
+			    file_name[main_dir_len] == '/')
+				is_main = true;
+		}
 	}
 
 	new_sym = xmalloc(sizeof(*new_sym));
@@ -922,18 +888,21 @@ static struct uftrace_python_symbol *convert_function_addr(PyObject *frame, PyOb
 				file_name = main_file;
 
 			obj = PyObject_GetAttrString(code, "co_firstlineno");
-			line = PyLong_AsLong(obj);
-			Py_DECREF(obj);
+			if (obj) {
+				line = PyLong_AsLong(obj);
+				Py_DECREF(obj);
 
-			update_dbg_info(func_name, new_sym->addr, file_name, line);
+				update_dbg_info(func_name, new_sym->addr, file_name, line);
+			}
 		}
 	}
-
-	/* keep the refcount of the code object to keep it alive */
 
 	rb_link_node(&new_sym->node, parent, p);
 	rb_insert_color(&new_sym->node, &code_tree);
 
+out:
+	Py_XDECREF(file_obj);
+	Py_DECREF(code);
 	return new_sym;
 }
 
@@ -1004,7 +973,9 @@ static void __attribute__((destructor)) uftrace_trace_python_finish(void)
 	remove_filters();
 
 	free(main_file);
+	main_file = NULL;
 	free(main_dir);
+	main_dir = NULL;
 }
 
 static PyObject *uftrace_trace_python_exit(PyObject *self, PyObject *obj)

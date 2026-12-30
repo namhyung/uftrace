@@ -36,8 +36,6 @@ if test -f ${SRCDIR}/check-deps/have_libdw; then
 fi
 if test -f ${SRCDIR}/check-deps/have_libpython3; then
     DEPS="${DEPS} python3"
-elif test -f ${SRCDIR}/check-deps/have_libpython2.7; then
-    DEPS="${DEPS} python2"
 fi
 if test -f ${SRCDIR}/check-deps/have_libluajit; then
     DEPS="${DEPS} luajit"

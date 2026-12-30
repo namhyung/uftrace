@@ -167,7 +167,7 @@ int command_script(int argc, char *argv[], struct uftrace_opts *opts)
 	};
 
 	if (!SCRIPT_ENABLED) {
-		pr_warn("script command is not supported due to missing libpython2.7.so\n");
+		pr_warn("script command is not supported due to missing libpython3.so\n");
 		return -1;
 	}
 

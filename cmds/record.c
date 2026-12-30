@@ -1629,7 +1629,7 @@ again:
 		if (!check_script_file(opts->exename, altname, sizeof(altname)))
 			pr_err_ns(UFTRACE_ELF_MSG, opts->exename);
 
-#if defined(HAVE_LIBPYTHON2) || defined(HAVE_LIBPYTHON3)
+#ifdef HAVE_LIBPYTHON3
 		if (strstr(script, "python")) {
 			opts->force = true;
 			/* TODO: disable sched event until it can merge subsequent events */
@@ -2220,7 +2220,7 @@ static int do_child_exec(int ready[], struct uftrace_opts *opts, int argc, char 
 		char *s, *p;
 		int i;
 
-#if defined(HAVE_LIBPYTHON2) || defined(HAVE_LIBPYTHON3)
+#ifdef HAVE_LIBPYTHON3
 		if (strstr(shebang, "python"))
 			is_python = true;
 #endif
