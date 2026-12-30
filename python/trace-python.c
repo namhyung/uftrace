@@ -31,9 +31,6 @@ struct uftrace_py_state {
 	PyObject *trace_func;
 };
 
-/* pointer to python tracing function (for libpython2.7) */
-static PyObject *uftrace_func __maybe_unused;
-
 /* RB tree of python_symbol to map code object to address */
 static struct rb_root code_tree = RB_ROOT;
 
@@ -655,8 +652,6 @@ static void init_uftrace(void)
 /* due to Python API usage, we need to exclude this part for unit testing. */
 #ifndef UNIT_TEST
 
-#ifdef HAVE_LIBPYTHON3
-
 /* this is called during GC traversal */
 static int uftrace_py_traverse(PyObject *m, visitproc visit, void *arg)
 {
@@ -738,46 +733,6 @@ PyMODINIT_FUNC PyInit_uftrace_python(void)
 	init_uftrace();
 	return m;
 }
-
-#else /* HAVE_LIBPYTHON2 */
-
-/* the name should be 'init' + <module name> */
-PyMODINIT_FUNC inituftrace_python(void)
-{
-	PyObject *m, *d;
-
-	outfp = stdout;
-	logfp = stdout;
-
-	m = Py_InitModule(UFTRACE_PYTHON_MODULE_NAME, uftrace_py_methods);
-	if (m == NULL)
-		return;
-
-	d = PyModule_GetDict(m);
-
-	/* keep the pointer to trace function as it's used as a return value */
-	uftrace_func = PyDict_GetItemString(d, "trace");
-
-	init_uftrace();
-}
-
-static PyObject *get_trace_function(void)
-{
-	Py_INCREF(uftrace_func);
-	return uftrace_func;
-}
-
-static bool is_string_type(PyObject *str)
-{
-	return PyString_Check(str);
-}
-
-static char *get_c_string(PyObject *str)
-{
-	return (char *)PyString_AsString(str);
-}
-
-#endif /* HAVE_LIBPYTHON2 */
 
 static char *get_python_funcname(PyObject *frame, PyObject *code, bool *is_main)
 {

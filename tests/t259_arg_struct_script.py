@@ -27,7 +27,7 @@ uftrace_end()
 """, cflags='-g', sort='dump')
 
     def build(self, name, cflags='', ldflags=''):
-        if not 'dwarf' in self.feature or not 'python' in self.feature:
+        if not 'dwarf' in self.feature or not 'python3' in self.feature:
             return TestBase.TEST_SKIP
         # cygprof doesn't support arguments now
         if cflags.find('-finstrument-functions') >= 0:
@@ -44,8 +44,3 @@ uftrace_end()
     def setup(self):
         self.subcmd = 'script'
         self.option = '-S %s/scripts/dump.py -a --no-libcall --no-event --record' % self.basedir
-
-    def fixup(self, cflags, result):
-        # handle the difference between python2 and python3 output
-        result = result.replace(" <class 'int'", " <type 'long'")
-        return result.replace(" <class ", " <type ")

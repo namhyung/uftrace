@@ -6,7 +6,7 @@
  * Released under the GPL v2.
  */
 
-#if defined(HAVE_LIBPYTHON2) || defined(HAVE_LIBPYTHON3)
+#ifdef HAVE_LIBPYTHON3
 
 /* This should be defined before #include "utils.h" */
 #define PR_FMT "script"
@@ -21,7 +21,7 @@
 #include <dlfcn.h>
 #include <pthread.h>
 
-/* python library name, it should support any version python v2 or v3 */
+/* python library name for python3 */
 static const char libpython[] = "libpython" stringify(LIBPYTHON_VERSION) ".so";
 
 /* python library handle returned by dlopen() */
@@ -148,20 +148,11 @@ static int load_python_api_funcs(void)
 	INIT_PY_API_FUNC(PyImport_Import);
 	INIT_PY_API_FUNC(Py_Finalize);
 
-#ifdef HAVE_LIBPYTHON2
-	INIT_PY_API_FUNC(PySys_SetPath);
-	INIT_PY_API_FUNC(PyString_FromString);
-	INIT_PY_API_FUNC(PyInt_FromLong);
-	INIT_PY_API_FUNC(PyString_AsString);
-	/* just to suppress compiler warning */
-	__Py_Dealloc = NULL;
-#else
 	INIT_PY_API_FUNC2(PySys_SetPath, Py_SetPath);
 	INIT_PY_API_FUNC2(PyString_FromString, PyUnicode_FromString);
 	INIT_PY_API_FUNC2(PyInt_FromLong, PyLong_FromLong);
 	INIT_PY_API_FUNC2(PyString_AsString, PyUnicode_AsUTF8);
 	INIT_PY_API_FUNC2(Py_Dealloc, _Py_Dealloc);
-#endif
 
 	INIT_PY_API_FUNC(PyErr_Occurred);
 	INIT_PY_API_FUNC(PyErr_Print);
@@ -1046,4 +1037,4 @@ TEST_CASE(script_python)
 #endif /* __SANITIZE_ADDRESS__ */
 #endif /* UNIT_TEST */
 
-#endif /* !(HAVE_LIBPYTHON2 || HAVE_LIBPYTHON3) */
+#endif /* HAVE_LIBPYTHON3 */
