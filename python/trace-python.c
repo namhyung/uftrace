@@ -298,6 +298,9 @@ static void write_symtab(const char *dirname)
 	void *buf = (void *)symtab;
 	unsigned len;
 
+	if (symtab == NULL)
+		return;
+
 	xasprintf(&filename, "%s/%s.sym", dirname, UFTRACE_PYTHON_SYMTAB_NAME);
 
 	fp = fopen(filename, "w");
@@ -336,6 +339,7 @@ static void write_symtab(const char *dirname)
 	fclose(fp);
 
 	munmap(symtab, uftrace_symtab_size);
+	symtab = NULL;
 	close(uftrace_shmem_fd);
 	uftrace_shmem_unlink(uftrace_shmem_name);
 }
@@ -418,6 +422,9 @@ static void write_dbginfo(const char *dirname)
 	void *buf = (void *)dbg_info;
 	unsigned len = 0;
 
+	if (dbg_info == NULL)
+		return;
+
 	xasprintf(&filename, "%s/%s.dbg", dirname, UFTRACE_PYTHON_SYMTAB_NAME);
 
 	fp = fopen(filename, "w");
@@ -454,6 +461,7 @@ static void write_dbginfo(const char *dirname)
 	fclose(fp);
 
 	munmap(dbg_info, uftrace_dbginfo_size);
+	dbg_info = NULL;
 	close(uftrace_shmem_dbg_fd);
 	uftrace_shmem_unlink(uftrace_shmem_dbg_name);
 }
@@ -965,7 +973,9 @@ static void __attribute__((destructor)) uftrace_trace_python_finish(void)
 	remove_filters();
 
 	free(main_file);
+	main_file = NULL;
 	free(main_dir);
+	main_dir = NULL;
 }
 
 static PyObject *uftrace_trace_python_exit(PyObject *self, PyObject *obj)
