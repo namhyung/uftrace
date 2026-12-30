@@ -775,21 +775,25 @@ static char *get_python_funcname(PyObject *frame, PyObject *code, bool *is_main)
 static char *get_c_funcname(PyObject *frame, PyObject *code)
 {
 	PyObject *name, *mod;
-	PyCFunctionObject *cfunc;
 	char *func_name = NULL;
 
 	if (!PyCFunction_Check(code))
 		return NULL;
-
-	cfunc = (void *)code;
 
 	if (PyObject_HasAttrString(code, "__qualname__"))
 		name = PyObject_GetAttrString(code, "__qualname__");
 	else
 		name = PyObject_GetAttrString(code, "__name__");
 
+	if (name == NULL) {
+		PyErr_Clear();
+		return NULL;
+	}
+
 	/* prepend module name if available */
-	mod = cfunc->m_module;
+	mod = PyObject_GetAttrString(code, "__module__");
+	if (mod == NULL)
+		PyErr_Clear();
 
 	if (mod && is_string_type(mod))
 		xasprintf(&func_name, "%s.%s", get_c_string(mod), get_c_string(name));
@@ -798,7 +802,8 @@ static char *get_c_funcname(PyObject *frame, PyObject *code)
 	else
 		xasprintf(&func_name, "%s.%s", "builtins", get_c_string(name));
 
-	Py_XDECREF(name);
+	Py_XDECREF(mod);
+	Py_DECREF(name);
 	return func_name;
 }
 
