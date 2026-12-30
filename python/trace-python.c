@@ -10,6 +10,9 @@
 #undef _POSIX_C_SOURCE
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
+#if PY_VERSION_HEX >= 0x03090000 && PY_VERSION_HEX < 0x030B0000
+#include <frameobject.h>
+#endif
 
 #include <fcntl.h>
 #include <fnmatch.h>
@@ -25,11 +28,6 @@
 #include "utils/shmem.h"
 #include "utils/symbol.h"
 #include "utils/utils.h"
-
-/* python module state */
-struct uftrace_py_state {
-	PyObject *trace_func;
-};
 
 /* RB tree of python_symbol to map code object to address */
 static struct rb_root code_tree = RB_ROOT;
@@ -63,9 +61,6 @@ static unsigned int uftrace_symtab_size;
 
 /* current debug info table size */
 static unsigned int uftrace_dbginfo_size;
-
-/* python3 adds a C function frame for builtins.exec() */
-static bool skip_first_frame;
 
 /* whether it should collect srcline info */
 static bool need_dbg_info = true;
@@ -132,12 +127,11 @@ static void (*cygprof_exit)(unsigned long child, unsigned long parent);
 const struct uftrace_arch_ops uftrace_arch_ops = {};
 #endif
 
-/* main trace function to be called from python interpreter */
-static PyObject *uftrace_trace_python(PyObject *self, PyObject *args);
+/* execute compiled code object with C-level profiling enabled */
+static PyObject *uftrace_run(PyObject *self, PyObject *args);
 
 static __attribute__((used)) PyMethodDef uftrace_py_methods[] = {
-	{ "trace", uftrace_trace_python, METH_VARARGS,
-	  PyDoc_STR("trace python function with uftrace.") },
+	{ "run", uftrace_run, METH_VARARGS, PyDoc_STR("run compiled python code with uftrace.") },
 	{ NULL, NULL, 0, NULL },
 };
 
@@ -505,10 +499,9 @@ static bool match_filter(struct uftrace_python_filter *filter, const char *fname
 }
 
 /* returns true if the current event should be skipped */
-static bool apply_filters(const char *event, struct uftrace_python_symbol *sym, bool is_pyfunc)
+static bool apply_filters(bool is_entry, struct uftrace_python_symbol *sym)
 {
 	struct uftrace_python_filter *filter;
-	bool is_entry = !strcmp(event, "call") || !strcmp(event, "c_call");
 	int delta = is_entry ? 1 : -1;
 
 	list_for_each_entry(filter, &filters, list) {
@@ -656,28 +649,13 @@ static struct PyModuleDef uftrace_module = {
 	PyModuleDef_HEAD_INIT,
 	UFTRACE_PYTHON_MODULE_NAME,
 	PyDoc_STR("C extension module to trace python functions with uftrace"),
-	sizeof(struct uftrace_py_state),
+	0,
 	uftrace_py_methods,
 	NULL, /* slots */
 	uftrace_py_traverse,
 	uftrace_py_clear,
 	uftrace_py_free,
 };
-
-static PyObject *get_trace_function(void)
-{
-	PyObject *mod;
-	struct uftrace_py_state *state;
-
-	mod = PyState_FindModule(&uftrace_module);
-	if (mod == NULL)
-		Py_RETURN_NONE;
-
-	state = PyModule_GetState(mod);
-
-	Py_INCREF(state->trace_func);
-	return state->trace_func;
-}
 
 static bool is_string_type(PyObject *utf8)
 {
@@ -689,11 +667,44 @@ static char *get_c_string(PyObject *utf8)
 	return (char *)PyUnicode_AsUTF8(utf8);
 }
 
+static PyObject *get_frame_code(PyFrameObject *frame)
+{
+#if PY_VERSION_HEX >= 0x03090000
+	return (PyObject *)PyFrame_GetCode(frame);
+#else
+	return PyObject_GetAttrString((PyObject *)frame, "f_code");
+#endif
+}
+
+static PyObject *get_frame_globals(PyFrameObject *frame)
+{
+#if PY_VERSION_HEX >= 0x030B0000
+	return PyFrame_GetGlobals(frame);
+#else
+	return PyObject_GetAttrString((PyObject *)frame, "f_globals");
+#endif
+}
+
+static void stop_profile(void)
+{
+#if PY_VERSION_HEX >= 0x030C0000
+	PyObject *exc = PyErr_GetRaisedException();
+
+	PyEval_SetProfile(NULL, NULL);
+	PyErr_SetRaisedException(exc);
+#else
+	PyObject *type, *val, *tb;
+
+	PyErr_Fetch(&type, &val, &tb);
+	PyEval_SetProfile(NULL, NULL);
+	PyErr_Restore(type, val, tb);
+#endif
+}
+
 /* the name should be 'PyInit_' + <module name> */
 PyMODINIT_FUNC PyInit_uftrace_python(void)
 {
-	PyObject *m, *d, *f;
-	struct uftrace_py_state *s;
+	PyObject *m;
 
 	outfp = stdout;
 	logfp = stdout;
@@ -702,23 +713,15 @@ PyMODINIT_FUNC PyInit_uftrace_python(void)
 	if (m == NULL)
 		return NULL;
 
-	d = PyModule_GetDict(m);
-	f = PyDict_GetItemString(d, "trace");
-
-	/* keep the pointer to trace function as it's used as a return value */
-	s = PyModule_GetState(m);
-	s->trace_func = f;
-
-	skip_first_frame = true;
-
 	init_uftrace();
 	return m;
 }
 
-static char *get_python_funcname(PyObject *frame, PyObject *code, bool *is_main)
+static char *get_python_funcname(PyFrameObject *frame, PyObject *code, bool *is_main)
 {
 	PyObject *name, *global;
 	char *func_name = NULL;
+	char *name_str;
 
 	*is_main = false;
 
@@ -727,36 +730,56 @@ static char *get_python_funcname(PyObject *frame, PyObject *code, bool *is_main)
 	else
 		name = PyObject_GetAttrString(code, "co_name");
 
+	if (name == NULL) {
+		PyErr_Clear();
+		return NULL;
+	}
+
+	name_str = get_c_string(name);
+	if (name_str == NULL) {
+		PyErr_Clear();
+		Py_DECREF(name);
+		return NULL;
+	}
+
 	/* prepend module name if available */
-	global = PyObject_GetAttrString(frame, "f_globals");
-	if (global && name) {
+	global = get_frame_globals(frame);
+	if (global == NULL) {
+		PyErr_Clear();
+	}
+	else {
 		PyObject *mod = PyDict_GetItemString(global, "__name__");
-		char *name_str = get_c_string(name);
 
 		/* 'mod' is a borrowed reference */
 		if (mod && is_string_type(mod)) {
 			char *mod_str = get_c_string(mod);
 
-			/* skip __main__. prefix for functions in the main module */
-			if (!strcmp(mod_str, "__main__"))
-				*is_main = true;
-			if (!*is_main || !strcmp(name_str, "<module>"))
-				xasprintf(&func_name, "%s.%s", mod_str, name_str);
+			if (mod_str == NULL) {
+				PyErr_Clear();
+			}
+			else {
+				/* skip __main__. prefix for functions in the main module */
+				if (!strcmp(mod_str, "__main__"))
+					*is_main = true;
+				if (!*is_main || !strcmp(name_str, "<module>"))
+					xasprintf(&func_name, "%s.%s", mod_str, name_str);
+			}
 		}
 		Py_DECREF(global);
 	}
 
-	if (func_name == NULL && name)
-		func_name = strdup(get_c_string(name));
+	if (func_name == NULL)
+		func_name = xstrdup(name_str);
 
-	Py_XDECREF(name);
+	Py_DECREF(name);
 	return func_name;
 }
 
-static char *get_c_funcname(PyObject *frame, PyObject *code)
+static char *get_c_funcname(PyObject *code)
 {
 	PyObject *name, *mod;
 	char *func_name = NULL;
+	char *name_str;
 
 	if (!PyCFunction_Check(code))
 		return NULL;
@@ -771,24 +794,40 @@ static char *get_c_funcname(PyObject *frame, PyObject *code)
 		return NULL;
 	}
 
+	name_str = get_c_string(name);
+	if (name_str == NULL) {
+		PyErr_Clear();
+		Py_DECREF(name);
+		return NULL;
+	}
+
 	/* prepend module name if available */
 	mod = PyObject_GetAttrString(code, "__module__");
 	if (mod == NULL)
 		PyErr_Clear();
 
-	if (mod && is_string_type(mod))
-		xasprintf(&func_name, "%s.%s", get_c_string(mod), get_c_string(name));
-	else if (strchr(get_c_string(name), '.'))
-		func_name = xstrdup(get_c_string(name));
-	else
-		xasprintf(&func_name, "%s.%s", "builtins", get_c_string(name));
+	if (mod && is_string_type(mod)) {
+		char *mod_str = get_c_string(mod);
+
+		if (mod_str != NULL)
+			xasprintf(&func_name, "%s.%s", mod_str, name_str);
+		else
+			PyErr_Clear();
+	}
+
+	if (func_name == NULL) {
+		if (strchr(name_str, '.'))
+			func_name = xstrdup(name_str);
+		else
+			xasprintf(&func_name, "%s.%s", "builtins", name_str);
+	}
 
 	Py_XDECREF(mod);
 	Py_DECREF(name);
 	return func_name;
 }
 
-static struct uftrace_python_symbol *convert_function_addr(PyObject *frame, PyObject *args,
+static struct uftrace_python_symbol *convert_function_addr(PyFrameObject *frame, PyObject *arg,
 							   bool is_pyfunc)
 {
 	struct rb_node *parent = NULL;
@@ -801,19 +840,21 @@ static struct uftrace_python_symbol *convert_function_addr(PyObject *frame, PyOb
 	int cmp;
 
 	if (is_pyfunc) {
-		code = PyObject_GetAttrString(frame, "f_code");
-		if (code == NULL)
+		code = get_frame_code(frame);
+		if (code == NULL) {
+			PyErr_Clear();
 			return NULL;
+		}
 	}
 	else {
-		code = args;
+		code = arg;
 		Py_INCREF(code);
 	}
 
 	if (is_pyfunc)
 		func_name = get_python_funcname(frame, code, &is_main);
 	else
-		func_name = get_c_funcname(frame, code);
+		func_name = get_c_funcname(code);
 
 	if (func_name == NULL)
 		goto out;
@@ -880,54 +921,68 @@ out:
 }
 
 /*
- * This is the actual trace function to be called for each python event.
+ * This is the C-level profile function called directly by the Python interpreter.
  */
-static PyObject *uftrace_trace_python(PyObject *self, PyObject *args)
+static int uftrace_profile_func(PyObject *obj, PyFrameObject *frame, int what, PyObject *arg)
 {
-	PyObject *frame, *args_tuple;
-	static PyObject *first_frame;
-	const char *event;
 	struct uftrace_python_symbol *sym;
-	bool is_pyfunc;
+	bool is_pyfunc, is_entry;
 
-	if (!PyArg_ParseTuple(args, "OsO", &frame, &event, &args_tuple))
-		Py_RETURN_NONE;
+	switch (what) {
+	case PyTrace_CALL:
+		is_pyfunc = true;
+		is_entry = true;
+		break;
+	case PyTrace_RETURN:
+		is_pyfunc = true;
+		is_entry = false;
+		break;
+	case PyTrace_C_CALL:
+		is_pyfunc = false;
+		is_entry = true;
+		break;
+	case PyTrace_C_RETURN:
+	case PyTrace_C_EXCEPTION:
+		is_pyfunc = false;
+		is_entry = false;
+		break;
+	default:
+		return 0;
+	}
 
-	if (first_frame == NULL)
-		first_frame = frame;
-	/* skip the first frame: builtins.exec() */
-	if (skip_first_frame && frame == first_frame)
-		Py_RETURN_NONE;
-
-	is_pyfunc = !strcmp(event, "call") || !strcmp(event, "return");
-	sym = convert_function_addr(frame, args_tuple, is_pyfunc);
+	sym = convert_function_addr(frame, arg, is_pyfunc);
 	if (sym == NULL)
-		Py_RETURN_NONE;
+		return 0;
 
-	if (filter_state.mode != FILTER_MODE_NONE && apply_filters(event, sym, is_pyfunc))
-		Py_RETURN_NONE;
+	if (filter_state.mode != FILTER_MODE_NONE && apply_filters(is_entry, sym))
+		return 0;
 
-	if (!strcmp(event, "call") || !strcmp(event, "c_call")) {
-		if (can_trace(true, sym))
+	if (can_trace(is_entry, sym)) {
+		if (is_entry)
 			cygprof_enter(sym->addr, 0);
 		else
-			Py_RETURN_NONE;
-	}
-	else if (!strcmp(event, "return") || !strcmp(event, "c_return")) {
-		if (can_trace(false, sym))
 			cygprof_exit(0, 0);
-		else
-			Py_RETURN_NONE;
-	}
-	else if (!strcmp(event, "c_exception")) {
-		/* C code exception doesn't generate c_return */
-		if (can_trace(false, sym))
-			cygprof_exit(0, 0);
-		else
-			Py_RETURN_NONE;
 	}
 
-	return get_trace_function();
+	return 0;
+}
+
+static PyObject *uftrace_run(PyObject *self, PyObject *args)
+{
+	PyObject *code, *globals, *ret;
+
+	if (!PyArg_ParseTuple(args, "OO", &code, &globals))
+		return NULL;
+
+	if (cygprof_enter && cygprof_exit)
+		PyEval_SetProfile(uftrace_profile_func, NULL);
+
+	ret = PyEval_EvalCode(code, globals, globals);
+
+	if (cygprof_enter && cygprof_exit)
+		stop_profile();
+
+	return ret;
 }
 
 static void __attribute__((destructor)) uftrace_trace_python_finish(void)
@@ -953,10 +1008,9 @@ static void __attribute__((destructor)) uftrace_trace_python_finish(void)
 
 #else /* UNIT_TEST */
 
-static PyObject *uftrace_trace_python(PyObject *self, PyObject *args)
+static PyObject *uftrace_run(PyObject *self, PyObject *args)
 {
 	/* just to suppress compiler warnings */
-	skip_first_frame = false;
 	code_tree = code_tree;
 
 	return NULL;
@@ -1037,14 +1091,14 @@ TEST_CASE(python_filter)
 	TEST_EQ(match_filter(filter, "xyz.test"), false);
 
 	pr_dbg("apply combined -F and -N filters\n");
-	TEST_EQ(apply_filters("call", &sym_mid, true), true);
-	TEST_EQ(apply_filters("call", &sym, true), false);
-	TEST_EQ(apply_filters("call", &sym_mid, true), false);
-	TEST_EQ(apply_filters("c_call", &sym_out, false), true);
-	TEST_EQ(apply_filters("c_return", &sym_out, false), true);
-	TEST_EQ(apply_filters("return", &sym_mid, true), false);
-	TEST_EQ(apply_filters("return", &sym, true), false);
-	TEST_EQ(apply_filters("return", &sym_mid, true), true);
+	TEST_EQ(apply_filters(true, &sym_mid), true);
+	TEST_EQ(apply_filters(true, &sym), false);
+	TEST_EQ(apply_filters(true, &sym_mid), false);
+	TEST_EQ(apply_filters(true, &sym_out), true);
+	TEST_EQ(apply_filters(false, &sym_out), true);
+	TEST_EQ(apply_filters(false, &sym_mid), false);
+	TEST_EQ(apply_filters(false, &sym), false);
+	TEST_EQ(apply_filters(false, &sym_mid), true);
 
 	remove_filters();
 
