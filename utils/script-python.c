@@ -38,7 +38,6 @@ static bool python_initialized;
 
 static void (*__Py_Initialize)(void);
 static void (*__Py_Finalize)(void);
-static void (*__PySys_SetPath)(char *);
 static PyObject *(*__PyImport_Import)(PyObject *name);
 
 static PyObject *(*__PyErr_Occurred)(void);
@@ -73,30 +72,13 @@ static int (*__PyDict_SetItem)(PyObject *mp, PyObject *key, PyObject *item);
 static int (*__PyDict_SetItemString)(PyObject *dp, const char *key, PyObject *item);
 static PyObject *(*__PyDict_GetItem)(PyObject *mp, PyObject *key);
 
-/* for python3.8+ compatibility */
-static void (*__Py_Dealloc)(PyObject *);
-
-#if PY_VERSION_HEX >= 0x03080000
-
-static inline void __Py_DECREF(PyObject *obj)
-{
-	if (--obj->ob_refcnt == 0)
-		__Py_Dealloc(obj);
-}
+static void (*__Py_DecRef)(PyObject *);
 
 #undef Py_DECREF
-#define Py_DECREF(obj) __Py_DECREF((PyObject *)obj))
-
-static inline void __Py_XDECREF(PyObject *obj)
-{
-	if (obj)
-		__Py_DECREF(obj);
-}
+#define Py_DECREF(obj) __Py_DecRef((PyObject *)(obj))
 
 #undef Py_XDECREF
-#define Py_XDECREF(obj) __Py_XDECREF((PyObject *)obj)
-
-#endif /* PY_VERSION_HEX >= 0x03080000 */
+#define Py_XDECREF(obj) __Py_DecRef((PyObject *)(obj))
 
 static PyObject *pModule, *pFuncBegin, *pFuncEntry, *pFuncExit, *pFuncEvent, *pFuncEnd;
 
@@ -148,11 +130,10 @@ static int load_python_api_funcs(void)
 	INIT_PY_API_FUNC(PyImport_Import);
 	INIT_PY_API_FUNC(Py_Finalize);
 
-	INIT_PY_API_FUNC2(PySys_SetPath, Py_SetPath);
 	INIT_PY_API_FUNC2(PyString_FromString, PyUnicode_FromString);
 	INIT_PY_API_FUNC2(PyInt_FromLong, PyLong_FromLong);
 	INIT_PY_API_FUNC2(PyString_AsString, PyUnicode_AsUTF8);
-	INIT_PY_API_FUNC2(Py_Dealloc, _Py_Dealloc);
+	INIT_PY_API_FUNC(Py_DecRef);
 
 	INIT_PY_API_FUNC(PyErr_Occurred);
 	INIT_PY_API_FUNC(PyErr_Print);
