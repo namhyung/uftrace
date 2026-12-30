@@ -729,9 +729,69 @@ static PyFrameObject *get_frame_back(PyFrameObject *frame)
 #endif
 }
 
+/* code object extra slot index for O(1) symbol lookup */
+static Py_ssize_t code_extra_idx = -1;
+
+static void init_code_extra(void)
+{
+	if (code_extra_idx >= 0)
+		return;
+
+#if PY_VERSION_HEX >= 0x030C0000
+	code_extra_idx = PyUnstable_Eval_RequestCodeExtraIndex(NULL);
+#elif PY_VERSION_HEX >= 0x03060000
+	code_extra_idx = _PyEval_RequestCodeExtraIndex(NULL);
+#endif
+}
+
+static struct uftrace_python_symbol *get_code_cached_sym(PyObject *code)
+{
+	void *extra = NULL;
+
+	if (code_extra_idx < 0)
+		return NULL;
+
+#if PY_VERSION_HEX >= 0x030C0000
+#if defined(Py_GIL_DISABLED) && PY_VERSION_HEX < 0x030F0000
+	pthread_rwlock_rdlock(&code_lock);
+	if (PyUnstable_Code_GetExtra(code, code_extra_idx, &extra) < 0) {
+		PyErr_Clear();
+		extra = NULL;
+	}
+	pthread_rwlock_unlock(&code_lock);
+#else
+	if (PyUnstable_Code_GetExtra(code, code_extra_idx, &extra) < 0) {
+		PyErr_Clear();
+		return NULL;
+	}
+#endif
+#elif PY_VERSION_HEX >= 0x03060000
+	if (_PyCode_GetExtra(code, code_extra_idx, &extra) < 0) {
+		PyErr_Clear();
+		return NULL;
+	}
+#endif
+	return extra;
+}
+
+static void set_code_cached_sym(PyObject *code, struct uftrace_python_symbol *sym)
+{
+	if (code_extra_idx < 0)
+		return;
+
+#if PY_VERSION_HEX >= 0x030C0000
+	if (PyUnstable_Code_SetExtra(code, code_extra_idx, sym) < 0)
+		PyErr_Clear();
+#elif PY_VERSION_HEX >= 0x03060000
+	if (_PyCode_SetExtra(code, code_extra_idx, sym) < 0)
+		PyErr_Clear();
+#endif
+}
+
 static bool is_frame_libcall(PyFrameObject *frame)
 {
 	PyObject *code, *global, *file_obj;
+	struct uftrace_python_symbol *sym;
 	bool is_main = false;
 
 	if (frame == NULL)
@@ -741,6 +801,13 @@ static bool is_frame_libcall(PyFrameObject *frame)
 	if (code == NULL) {
 		PyErr_Clear();
 		return true;
+	}
+
+	/* fast path: O(1) lookup via co_extra cache */
+	sym = get_code_cached_sym(code);
+	if (sym != NULL) {
+		Py_DECREF(code);
+		return (sym->flag & UFT_PYSYM_F_LIBCALL) != 0;
 	}
 
 	global = get_frame_globals(frame);
@@ -875,6 +942,8 @@ PyMODINIT_FUNC PyInit_uftrace_python(void)
 #endif
 
 	init_uftrace();
+	if (symtab != NULL)
+		init_code_extra();
 	return m;
 }
 
@@ -1029,6 +1098,12 @@ static struct uftrace_python_symbol *convert_function_addr(PyFrameObject *frame,
 			PyErr_Clear();
 			return NULL;
 		}
+
+		new_sym = get_code_cached_sym(code);
+		if (new_sym != NULL) {
+			Py_DECREF(code);
+			return new_sym;
+		}
 	}
 	else {
 		code = arg;
@@ -1053,6 +1128,15 @@ static struct uftrace_python_symbol *convert_function_addr(PyFrameObject *frame,
 	pthread_rwlock_unlock(&code_lock);
 
 	if (iter != NULL) {
+		if (is_pyfunc) {
+#if defined(Py_GIL_DISABLED) && PY_VERSION_HEX < 0x030F0000
+			pthread_rwlock_wrlock(&code_lock);
+			set_code_cached_sym(code, iter);
+			pthread_rwlock_unlock(&code_lock);
+#else
+			set_code_cached_sym(code, iter);
+#endif
+		}
 		free(func_name);
 		new_sym = iter;
 		goto out;
@@ -1102,6 +1186,8 @@ static struct uftrace_python_symbol *convert_function_addr(PyFrameObject *frame,
 		/* compare func_name */
 		cmp = strcmp(iter->name, func_name);
 		if (cmp == 0) {
+			if (is_pyfunc)
+				set_code_cached_sym(code, iter);
 			pthread_rwlock_unlock(&code_lock);
 			free(func_name);
 			new_sym = iter;
@@ -1133,6 +1219,8 @@ static struct uftrace_python_symbol *convert_function_addr(PyFrameObject *frame,
 
 	rb_link_node(&new_sym->node, parent, p);
 	rb_insert_color(&new_sym->node, &code_tree);
+	if (is_pyfunc)
+		set_code_cached_sym(code, new_sym);
 	pthread_rwlock_unlock(&code_lock);
 
 out:
