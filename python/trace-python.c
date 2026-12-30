@@ -812,8 +812,8 @@ static struct uftrace_python_symbol *convert_function_addr(PyObject *frame, PyOb
 {
 	struct rb_node *parent = NULL;
 	struct rb_node **p = &code_tree.rb_node;
-	struct uftrace_python_symbol *iter, *new_sym;
-	PyObject *code;
+	struct uftrace_python_symbol *iter, *new_sym = NULL;
+	PyObject *code, *file_obj = NULL;
 	const char *file_name = NULL;
 	char *func_name;
 	bool is_main = false;
@@ -834,11 +834,8 @@ static struct uftrace_python_symbol *convert_function_addr(PyObject *frame, PyOb
 	else
 		func_name = get_c_funcname(frame, code);
 
-	/* code is not used anymore */
-	Py_DECREF(code);
-
 	if (func_name == NULL)
-		return NULL;
+		goto out;
 
 	while (*p) {
 		parent = *p;
@@ -848,7 +845,8 @@ static struct uftrace_python_symbol *convert_function_addr(PyObject *frame, PyOb
 		cmp = strcmp(iter->name, func_name);
 		if (cmp == 0) {
 			free(func_name);
-			return iter;
+			new_sym = iter;
+			goto out;
 		}
 		if (cmp < 0)
 			p = &parent->rb_left;
@@ -857,15 +855,15 @@ static struct uftrace_python_symbol *convert_function_addr(PyObject *frame, PyOb
 	}
 
 	if (main_dir && PyObject_HasAttrString(code, "co_filename")) {
-		PyObject *obj;
+		file_obj = PyObject_GetAttrString(code, "co_filename");
+		if (file_obj) {
+			file_name = get_c_string(file_obj);
 
-		obj = PyObject_GetAttrString(code, "co_filename");
-		file_name = get_c_string(obj);
-		Py_DECREF(obj);
-
-		/* check if this function is from the same directory as the main script */
-		if (!strncmp(file_name, main_dir, main_dir_len) && file_name[main_dir_len] == '/')
-			is_main = true;
+			/* check if this function is from the same directory as the main script */
+			if (file_name && !strncmp(file_name, main_dir, main_dir_len) &&
+			    file_name[main_dir_len] == '/')
+				is_main = true;
+		}
 	}
 
 	new_sym = xmalloc(sizeof(*new_sym));
@@ -882,18 +880,21 @@ static struct uftrace_python_symbol *convert_function_addr(PyObject *frame, PyOb
 				file_name = main_file;
 
 			obj = PyObject_GetAttrString(code, "co_firstlineno");
-			line = PyLong_AsLong(obj);
-			Py_DECREF(obj);
+			if (obj) {
+				line = PyLong_AsLong(obj);
+				Py_DECREF(obj);
 
-			update_dbg_info(func_name, new_sym->addr, file_name, line);
+				update_dbg_info(func_name, new_sym->addr, file_name, line);
+			}
 		}
 	}
-
-	/* keep the refcount of the code object to keep it alive */
 
 	rb_link_node(&new_sym->node, parent, p);
 	rb_insert_color(&new_sym->node, &code_tree);
 
+out:
+	Py_XDECREF(file_obj);
+	Py_DECREF(code);
 	return new_sym;
 }
 
