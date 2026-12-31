@@ -527,6 +527,9 @@ static bool apply_filters(const char *event, struct uftrace_python_symbol *sym, 
 	if (filter_state.count_out > 0)
 		return true;
 
+	if (filter && filter->mode == FILTER_MODE_OUT && !is_entry)
+		return true;
+
 	if (filter_state.mode == FILTER_MODE_IN) {
 		if (filter_state.count_in > 0)
 			return false;
@@ -535,10 +538,6 @@ static bool apply_filters(const char *event, struct uftrace_python_symbol *sym, 
 			return false;
 
 		return true;
-	}
-	if (filter_state.mode == FILTER_MODE_OUT) {
-		if (filter && filter->mode == FILTER_MODE_OUT && !is_entry)
-			return true;
 	}
 	return false;
 }
@@ -1019,9 +1018,15 @@ TEST_CASE(python_filter)
 	struct uftrace_python_symbol sym = {
 		.name = "test.sym",
 	};
+	struct uftrace_python_symbol sym_mid = {
+		.name = "mid",
+	};
+	struct uftrace_python_symbol sym_out = {
+		.name = "mod.skip",
+	};
 	struct uftrace_python_filter *filter;
 
-	setenv("UFTRACE_FILTER", "^test", 1);
+	setenv("UFTRACE_FILTER", "^test;!.skip", 1);
 
 	init_filters();
 	TEST_EQ(list_empty(&filters), false);
@@ -1031,8 +1036,15 @@ TEST_CASE(python_filter)
 	TEST_EQ(match_filter(filter, "test.abc"), true);
 	TEST_EQ(match_filter(filter, "xyz.test"), false);
 
-	pr_dbg("apply filters\n");
+	pr_dbg("apply combined -F and -N filters\n");
+	TEST_EQ(apply_filters("call", &sym_mid, true), true);
 	TEST_EQ(apply_filters("call", &sym, true), false);
+	TEST_EQ(apply_filters("call", &sym_mid, true), false);
+	TEST_EQ(apply_filters("c_call", &sym_out, false), true);
+	TEST_EQ(apply_filters("c_return", &sym_out, false), true);
+	TEST_EQ(apply_filters("return", &sym_mid, true), false);
+	TEST_EQ(apply_filters("return", &sym, true), false);
+	TEST_EQ(apply_filters("return", &sym_mid, true), true);
 
 	remove_filters();
 
