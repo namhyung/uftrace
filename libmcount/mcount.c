@@ -1733,16 +1733,16 @@ static void __cygprof_exit(unsigned long parent, unsigned long child)
 	if (mtdp->idx > mcount_rstack_max)
 		goto out;
 
-	rstack = &mtdp->rstack[mtdp->idx - 1];
-
 	/* discard unpaired cygprof exit (due to compiler bug?) */
-	if (unlikely(!(rstack->flags & MCOUNT_FL_CYGPROF))) {
+	if (unlikely(mtdp->idx <= 0 || !(mtdp->rstack[mtdp->idx - 1].flags & MCOUNT_FL_CYGPROF))) {
 		static pthread_once_t warn_once = PTHREAD_ONCE_INIT;
 
 		pthread_once(&warn_once, warn_unpaired_cygprof);
 		mcount_unguard_recursion(mtdp);
 		return;
 	}
+
+	rstack = &mtdp->rstack[mtdp->idx - 1];
 
 	if (!(rstack->flags & MCOUNT_FL_NORECORD))
 		rstack->end_time = mcount_gettime();
@@ -1860,6 +1860,11 @@ static void _xray_exit(long *retval)
 	 */
 	if (mtdp->idx > mcount_rstack_max)
 		goto out;
+
+	if (unlikely(mtdp->idx <= 0)) {
+		mcount_unguard_recursion(mtdp);
+		return;
+	}
 
 	rstack = &mtdp->rstack[mtdp->idx - 1];
 
