@@ -1038,6 +1038,142 @@ static void free_tid_list(void)
 	}
 }
 
+static int filter_python_symtab_shmem(const struct dirent *de)
+{
+	const char *prefix = UFTRACE_PYTHON_SHMEM_PREFIX + 1;
+
+	return !strncmp(de->d_name, prefix, strlen(prefix));
+}
+
+static bool is_traced_pid(int main_pid, int pid)
+{
+	struct tid_list *tl;
+
+	if (pid == main_pid)
+		return true;
+
+	list_for_each_entry(tl, &tid_list_head, list) {
+		if (tl->pid == pid || tl->tid == pid)
+			return true;
+	}
+	return false;
+}
+
+static void flush_python_symtab_file(const char *dirname, const char *shmem_name, bool is_dbg)
+{
+	int fd;
+	struct stat st;
+	union uftrace_python_symtab *symtab;
+	char *filename = NULL;
+	FILE *fp;
+	const char *buf;
+	size_t len;
+
+	fd = uftrace_shmem_open(shmem_name, O_RDONLY, 0);
+	if (fd < 0)
+		return;
+
+	if (fstat(fd, &st) < 0 || st.st_size < UFTRACE_PYTHON_SYMTAB_HDRSZ)
+		goto out_close;
+
+	symtab = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+	if (symtab == MAP_FAILED)
+		goto out_close;
+
+	if (symtab->count == 0 || symtab->offset <= UFTRACE_PYTHON_SYMTAB_HDRSZ)
+		goto out_unmap;
+
+	buf = (const char *)symtab + UFTRACE_PYTHON_SYMTAB_HDRSZ;
+	len = MIN((size_t)symtab->offset, (size_t)st.st_size) - UFTRACE_PYTHON_SYMTAB_HDRSZ;
+
+	/* drop incomplete trailing entry if the child died mid-write */
+	len = strnlen(buf, len);
+	while (len > 0 && buf[len - 1] != '\n')
+		len--;
+
+	if (len == 0)
+		goto out_unmap;
+
+	xasprintf(&filename, "%s/%s.%s", dirname, UFTRACE_PYTHON_SYMTAB_NAME,
+		  is_dbg ? "dbg" : "sym");
+
+	fp = fopen(filename, "w");
+	free(filename);
+	if (fp == NULL) {
+		pr_warn("flushing python %s failed: %m\n", is_dbg ? "debug info" : "symbol table");
+		goto out_unmap;
+	}
+
+	pr_dbg("flushing pending python %s (count=%u)\n", is_dbg ? "debug info" : "symbol table",
+	       symtab->count);
+
+	if (!is_dbg)
+		fprintf(fp, "# symbols: %u\n", symtab->count);
+	fprintf(fp, "# path name: %s\n", UFTRACE_PYTHON_SYMTAB_NAME);
+
+	if (fwrite_all(buf, len, fp) < 0)
+		pr_warn("failed to write python %s file\n", is_dbg ? "debug info" : "symbol");
+
+	if (!is_dbg)
+		fprintf(fp, "%016x %c %s\n", symtab->count + 1, '?', "__sym_end");
+
+	fclose(fp);
+
+out_unmap:
+	munmap(symtab, st.st_size);
+out_close:
+	close(fd);
+	uftrace_shmem_unlink(shmem_name);
+}
+
+static void flush_python_symtab_shmem(const char *dirname, int main_pid)
+{
+	const char *shmem_root = uftrace_shmem_root();
+	const char *sym_prefix = UFTRACE_PYTHON_SHMEM_PREFIX + 1;
+	const char *dbg_prefix = UFTRACE_PYTHON_SHMEM_DBG_PREFIX + 1;
+	struct dirent **shmem_bufs;
+	int i, num;
+
+	if (access(shmem_root, F_OK) != 0)
+		return;
+
+	num = scandir(shmem_root, &shmem_bufs, filter_python_symtab_shmem, alphasort);
+	if (num < 0)
+		return;
+
+	for (i = 0; i < num; i++) {
+		const char *dname = shmem_bufs[i]->d_name;
+		const char *pid_str;
+		char *endptr;
+		long pid;
+		bool is_dbg;
+
+		if (!strncmp(dname, dbg_prefix, strlen(dbg_prefix))) {
+			pid_str = dname + strlen(dbg_prefix);
+			is_dbg = true;
+		}
+		else {
+			pid_str = dname + strlen(sym_prefix);
+			is_dbg = false;
+		}
+
+		if (isdigit((unsigned char)*pid_str)) {
+			pid = strtol(pid_str, &endptr, 10);
+			if (*endptr == '\0' && pid > 0 && pid <= INT_MAX &&
+			    is_traced_pid(main_pid, pid)) {
+				char *shmem_name = NULL;
+
+				xasprintf(&shmem_name, "/%s", dname);
+				flush_python_symtab_file(dirname, shmem_name, is_dbg);
+				free(shmem_name);
+			}
+		}
+
+		free(shmem_bufs[i]);
+	}
+	free(shmem_bufs);
+}
+
 static bool check_tid_list(void)
 {
 	struct tid_list *tl;
@@ -1998,6 +2134,7 @@ static void finish_writers(struct writer_data *wd, struct uftrace_opts *opts)
 
 	flush_shmem_list(opts->dirname, opts->bufsize);
 	record_remaining_buffer(opts, wd->sock);
+	flush_python_symtab_shmem(opts->dirname, wd->pid);
 	unlink_shmem_list();
 	free_tid_list();
 
@@ -2343,3 +2480,106 @@ int command_record(int argc, char *argv[], struct uftrace_opts *opts)
 	}
 	return ret;
 }
+
+#ifdef UNIT_TEST
+TEST_CASE(record_python_symtab_shmem)
+{
+	int pid = getpid();
+	int other_pid = pid + 1000000;
+	char sym_shm[64];
+	char dbg_shm[64];
+	char other_shm[64];
+	char tmpdir[] = "/tmp/uftrace-pyshm-XXXXXX";
+	char filename[PATH_MAX];
+	char line[128];
+	const char sym_data[] =
+		"0000000000000001 T foo\n0000000000000002 P bar\n0000000000000003 T";
+	const char dbg_data[] = "F: 1 foo\nL: 10 test.py\n";
+	union uftrace_python_symtab *buf;
+	FILE *fp;
+	int fd;
+
+	TEST_NE(mkdtemp(tmpdir), NULL);
+
+	snprintf(sym_shm, sizeof(sym_shm), "%s%d", UFTRACE_PYTHON_SHMEM_PREFIX, pid);
+	snprintf(dbg_shm, sizeof(dbg_shm), "%s%d", UFTRACE_PYTHON_SHMEM_DBG_PREFIX, pid);
+	snprintf(other_shm, sizeof(other_shm), "%s%d", UFTRACE_PYTHON_SHMEM_PREFIX, other_pid);
+
+	/* populate pending symtab shmem with a truncated trailing line */
+	fd = uftrace_shmem_open(sym_shm, O_RDWR | O_CREAT | O_TRUNC, UFTRACE_SHMEM_PERMISSION_MODE);
+	TEST_GE(fd, 0);
+	TEST_EQ(ftruncate(fd, 4096), 0);
+	buf = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	TEST_NE(buf, MAP_FAILED);
+	buf->count = 3;
+	buf->offset = UFTRACE_PYTHON_SYMTAB_HDRSZ + sizeof(sym_data) - 1;
+	memcpy((char *)buf + UFTRACE_PYTHON_SYMTAB_HDRSZ, sym_data, sizeof(sym_data) - 1);
+	munmap(buf, 4096);
+	close(fd);
+
+	/* populate pending dbginfo shmem */
+	fd = uftrace_shmem_open(dbg_shm, O_RDWR | O_CREAT | O_TRUNC, UFTRACE_SHMEM_PERMISSION_MODE);
+	TEST_GE(fd, 0);
+	TEST_EQ(ftruncate(fd, 4096), 0);
+	buf = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	TEST_NE(buf, MAP_FAILED);
+	buf->count = 1;
+	buf->offset = UFTRACE_PYTHON_SYMTAB_HDRSZ + sizeof(dbg_data) - 1;
+	memcpy((char *)buf + UFTRACE_PYTHON_SYMTAB_HDRSZ, dbg_data, sizeof(dbg_data) - 1);
+	munmap(buf, 4096);
+	close(fd);
+
+	/* create an unrelated session's shmem to verify it is left untouched */
+	fd = uftrace_shmem_open(other_shm, O_RDWR | O_CREAT | O_TRUNC,
+				UFTRACE_SHMEM_PERMISSION_MODE);
+	TEST_GE(fd, 0);
+	TEST_EQ(ftruncate(fd, 4096), 0);
+	close(fd);
+
+	pr_dbg("flush pending python symtab shmem files for pid %d\n", pid);
+	flush_python_symtab_shmem(tmpdir, pid);
+
+	/* verify python.fake.sym was written without the truncated trailing line */
+	snprintf(filename, sizeof(filename), "%s/%s.sym", tmpdir, UFTRACE_PYTHON_SYMTAB_NAME);
+	fp = fopen(filename, "r");
+	TEST_NE(fp, NULL);
+	TEST_NE(fgets(line, sizeof(line), fp), NULL);
+	TEST_STREQ(line, "# symbols: 3\n");
+	TEST_NE(fgets(line, sizeof(line), fp), NULL);
+	TEST_STREQ(line, "# path name: python.fake\n");
+	TEST_NE(fgets(line, sizeof(line), fp), NULL);
+	TEST_STREQ(line, "0000000000000001 T foo\n");
+	TEST_NE(fgets(line, sizeof(line), fp), NULL);
+	TEST_STREQ(line, "0000000000000002 P bar\n");
+	TEST_NE(fgets(line, sizeof(line), fp), NULL);
+	TEST_STREQ(line, "0000000000000004 ? __sym_end\n");
+	TEST_EQ(fgets(line, sizeof(line), fp), NULL);
+	fclose(fp);
+	unlink(filename);
+
+	/* verify python.fake.dbg was written */
+	snprintf(filename, sizeof(filename), "%s/%s.dbg", tmpdir, UFTRACE_PYTHON_SYMTAB_NAME);
+	fp = fopen(filename, "r");
+	TEST_NE(fp, NULL);
+	TEST_NE(fgets(line, sizeof(line), fp), NULL);
+	TEST_STREQ(line, "# path name: python.fake\n");
+	TEST_NE(fgets(line, sizeof(line), fp), NULL);
+	TEST_STREQ(line, "F: 1 foo\n");
+	TEST_NE(fgets(line, sizeof(line), fp), NULL);
+	TEST_STREQ(line, "L: 10 test.py\n");
+	TEST_EQ(fgets(line, sizeof(line), fp), NULL);
+	fclose(fp);
+	unlink(filename);
+
+	/* verify traced shmems were unlinked and unrelated shmem remains */
+	TEST_LT(uftrace_shmem_open(sym_shm, O_RDONLY, 0), 0);
+	TEST_LT(uftrace_shmem_open(dbg_shm, O_RDONLY, 0), 0);
+	fd = uftrace_shmem_open(other_shm, O_RDONLY, 0);
+	TEST_GE(fd, 0);
+	close(fd);
+	TEST_EQ(uftrace_shmem_unlink(other_shm), 0);
+
+	rmdir(tmpdir);
+	return TEST_OK;
+}
+#endif /* UNIT_TEST */
