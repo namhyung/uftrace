@@ -1416,6 +1416,7 @@ static int read_task_watch_event(struct uftrace_task_reader *task,
 				 struct uftrace_watch_event *watch, uint16_t *plen)
 {
 	uint16_t len;
+	size_t addr_size = data_is_lp64(task->h) ? 8 : 4;
 
 	memset(&watch->var, 0, sizeof(watch->var));
 
@@ -1424,18 +1425,15 @@ static int read_task_watch_event(struct uftrace_task_reader *task,
 
 	*plen = len;
 
-	if (data_is_lp64(task->h)) {
-		if (fread(&watch->var.addr, 8, 1, task->fp) != 1)
-			return -1;
-
-		len -= 8;
+	if (len <= addr_size || len - addr_size > sizeof(watch->var.data)) {
+		pr_dbg("invalid watch event length: %u\n", len);
+		return -1;
 	}
-	else {
-		if (fread(&watch->var.addr, 4, 1, task->fp) != 1)
-			return -1;
 
-		len -= 4;
-	}
+	if (fread(&watch->var.addr, addr_size, 1, task->fp) != 1)
+		return -1;
+
+	len -= addr_size;
 
 	if (fread(&watch->var.data, len, 1, task->fp) != 1)
 		return -1;
@@ -1605,8 +1603,17 @@ int read_task_ustack(struct uftrace_data *handle, struct uftrace_task_reader *ta
 			read_task_args(task, &task->ustack, false);
 		else if (task->ustack.type == UFTRACE_EXIT)
 			read_task_args(task, &task->ustack, true);
-		else if (task->ustack.type == UFTRACE_EVENT)
-			read_task_event(task, &task->ustack);
+		else if (task->ustack.type == UFTRACE_EVENT) {
+			/*
+			 * On a rejected or truncated event, stop this task
+			 * instead of falling through with the previous
+			 * event's task->args still in place.
+			 */
+			if (read_task_event(task, &task->ustack) < 0) {
+				task->done = true;
+				return -1;
+			}
+		}
 
 		if (unlikely(task->args.args == NULL || task->args.len == 0)) {
 			struct uftrace_symbol *sym;
@@ -2926,6 +2933,108 @@ TEST_CASE(fstack_fixup)
 
 		pr_dbg("adjust stack count after filter check\n");
 		fstack_check_filter_done(task);
+	}
+
+	return TEST_OK;
+}
+
+/* feed a single watch-variable event payload to read_task_watch_event() */
+static int fstack_watch_var_read(uint8_t elf_class, uint16_t len_field, size_t data_len,
+				 struct uftrace_watch_event *watch, uint16_t *plen)
+{
+	struct uftrace_data handle = {
+		.hdr = { .elf_class = elf_class },
+	};
+	struct uftrace_task_reader task = {
+		.h = &handle,
+	};
+	size_t addr_size = (elf_class == ELFCLASS64) ? 8 : 4;
+	uint8_t buf[2 + 8 + 64];
+	size_t n = 0;
+	int ret;
+
+	memcpy(buf + n, &len_field, sizeof(len_field));
+	n += sizeof(len_field);
+	memset(buf + n, 0xab, addr_size); /* address */
+	n += addr_size;
+	memset(buf + n, 0xcd, data_len); /* watched data */
+	n += data_len;
+
+	task.fp = fmemopen(buf, n, "rb");
+	if (task.fp == NULL)
+		return -2;
+
+	ret = read_task_watch_event(&task, watch, plen);
+	fclose(task.fp);
+	return ret;
+}
+
+TEST_CASE(fstack_watch_var_length)
+{
+	struct uftrace_watch_event watch;
+	uint16_t plen;
+	uint8_t elf_class[] = { ELFCLASS64, ELFCLASS32 };
+	unsigned i;
+
+	for (i = 0; i < ARRAY_SIZE(elf_class); i++) {
+		size_t addr_size = (elf_class[i] == ELFCLASS64) ? 8 : 4;
+
+		pr_dbg("checking valid watch event (address size %zd)\n", addr_size);
+		TEST_EQ(fstack_watch_var_read(elf_class[i], addr_size + 4, 4, &watch, &plen), 0);
+		TEST_EQ((uint64_t)plen, (uint64_t)(addr_size + 4));
+		TEST_EQ(watch.var.data, (uint64_t)0xcdcdcdcd);
+
+		pr_dbg("checking valid watch event with 8-byte data\n");
+		TEST_EQ(fstack_watch_var_read(elf_class[i], addr_size + 8, 8, &watch, &plen), 0);
+		TEST_EQ(watch.var.data, (uint64_t)0xcdcdcdcdcdcdcdcdULL);
+
+		pr_dbg("checking length shorter than the address\n");
+		TEST_EQ(fstack_watch_var_read(elf_class[i], addr_size - 2, addr_size - 2, &watch,
+					      &plen),
+			-1);
+
+		pr_dbg("checking length equal to the address (no data)\n");
+		TEST_EQ(fstack_watch_var_read(elf_class[i], addr_size, 0, &watch, &plen), -1);
+
+		pr_dbg("checking data larger than the destination\n");
+		TEST_EQ(fstack_watch_var_read(elf_class[i], addr_size + 16, 16, &watch, &plen), -1);
+
+		pr_dbg("checking truncated data\n");
+		TEST_EQ(fstack_watch_var_read(elf_class[i], addr_size + 4, 1, &watch, &plen), -1);
+	}
+
+	pr_dbg("checking a valid event followed by a bad one\n");
+	{
+		struct uftrace_data handle = {
+			.hdr = { .elf_class = ELFCLASS64 },
+		};
+		struct uftrace_task_reader task = {
+			.h = &handle,
+		};
+		uint16_t good_len = 8 + 4;
+		uint16_t bad_len = 8 + 16;
+		uint8_t buf[2 + 8 + 4 + 2 + 8 + 16];
+		size_t n = 0;
+
+		memcpy(buf + n, &good_len, sizeof(good_len));
+		n += sizeof(good_len);
+		memset(buf + n, 0xab, 8); /* address */
+		n += 8;
+		memset(buf + n, 0x11, 4); /* data */
+		n += 4;
+		memcpy(buf + n, &bad_len, sizeof(bad_len));
+		n += sizeof(bad_len);
+		memset(buf + n, 0xab, 8); /* address */
+		n += 8;
+		memset(buf + n, 0x22, 16); /* oversized data */
+		n += 16;
+
+		task.fp = fmemopen(buf, n, "rb");
+		TEST_NE(task.fp, NULL);
+		TEST_EQ(read_task_watch_event(&task, &watch, &plen), 0);
+		TEST_EQ(watch.var.data, (uint64_t)0x11111111);
+		TEST_EQ(read_task_watch_event(&task, &watch, &plen), -1);
+		fclose(task.fp);
 	}
 
 	return TEST_OK;
