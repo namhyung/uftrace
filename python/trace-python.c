@@ -46,9 +46,6 @@ static int main_dir_len;
 /* initial size of the symbol table and unit size for increment */
 #define UFTRACE_PYTHON_SYMTAB_SIZE (1 * 1024 * 1024)
 
-/* size of the symbol table header (including the padding) */
-#define UFTRACE_PYTHON_SYMTAB_HDRSZ (48)
-
 /* name of the shared memory region for symbol table: /uftrace-python-PID */
 static char uftrace_shmem_name[32];
 
@@ -72,25 +69,6 @@ static bool skip_first_frame;
 
 /* whether it should collect srcline info */
 static bool need_dbg_info = true;
-
-/*
- * Symbol table header in a shared memory.
- *
- * It consists of count and offset, but they are combined into a val for
- * atomic update in case of multi-processing.  It also has some padding
- * before the actual data, and it will be converted to comments when it
- * writes the symtab to a file.
- *
- * The rest area in the shared memory is the content of the symbol file.
- */
-union uftrace_python_symtab {
-	uint64_t val; /* for atomic update */
-	struct {
-		uint32_t count; /* number of symbols */
-		uint32_t offset; /* next position to write */
-	};
-	char padding[UFTRACE_PYTHON_SYMTAB_HDRSZ];
-};
 
 /* maintain a symbol table for .sym file */
 static union uftrace_python_symtab *symtab;
@@ -157,14 +135,9 @@ const struct uftrace_arch_ops uftrace_arch_ops = {};
 /* main trace function to be called from python interpreter */
 static PyObject *uftrace_trace_python(PyObject *self, PyObject *args);
 
-/* hooking function of os._exit() for proper cleanup */
-static PyObject *uftrace_trace_python_exit(PyObject *self, PyObject *obj);
-
 static __attribute__((used)) PyMethodDef uftrace_py_methods[] = {
 	{ "trace", uftrace_trace_python, METH_VARARGS,
 	  PyDoc_STR("trace python function with uftrace.") },
-	{ "exit", uftrace_trace_python_exit, METH_O,
-	  PyDoc_STR("exit the target program with cleanup.") },
 	{ NULL, NULL, 0, NULL },
 };
 
@@ -223,7 +196,8 @@ static void find_libmcount_funcs(void)
 
 static void init_symtab(void)
 {
-	snprintf(uftrace_shmem_name, sizeof(uftrace_shmem_name), "/uftrace-python-%d", getpid());
+	snprintf(uftrace_shmem_name, sizeof(uftrace_shmem_name), "%s%d",
+		 UFTRACE_PYTHON_SHMEM_PREFIX, getpid());
 
 	uftrace_shmem_fd = uftrace_shmem_open(uftrace_shmem_name, O_RDWR | O_CREAT | O_TRUNC,
 					      UFTRACE_SHMEM_PERMISSION_MODE);
@@ -346,8 +320,8 @@ static void write_symtab(const char *dirname)
 
 static void init_dbginfo(void)
 {
-	snprintf(uftrace_shmem_dbg_name, sizeof(uftrace_shmem_dbg_name), "/uftrace-python-dbg-%d",
-		 getpid());
+	snprintf(uftrace_shmem_dbg_name, sizeof(uftrace_shmem_dbg_name), "%s%d",
+		 UFTRACE_PYTHON_SHMEM_DBG_PREFIX, getpid());
 
 	uftrace_shmem_dbg_fd = uftrace_shmem_open(
 		uftrace_shmem_dbg_name, O_RDWR | O_CREAT | O_TRUNC, UFTRACE_SHMEM_PERMISSION_MODE);
@@ -553,6 +527,9 @@ static bool apply_filters(const char *event, struct uftrace_python_symbol *sym, 
 	if (filter_state.count_out > 0)
 		return true;
 
+	if (filter && filter->mode == FILTER_MODE_OUT && !is_entry)
+		return true;
+
 	if (filter_state.mode == FILTER_MODE_IN) {
 		if (filter_state.count_in > 0)
 			return false;
@@ -561,10 +538,6 @@ static bool apply_filters(const char *event, struct uftrace_python_symbol *sym, 
 			return false;
 
 		return true;
-	}
-	if (filter_state.mode == FILTER_MODE_OUT) {
-		if (filter && filter->mode == FILTER_MODE_OUT && !is_entry)
-			return true;
 	}
 	return false;
 }
@@ -978,14 +951,6 @@ static void __attribute__((destructor)) uftrace_trace_python_finish(void)
 	main_dir = NULL;
 }
 
-static PyObject *uftrace_trace_python_exit(PyObject *self, PyObject *obj)
-{
-	int n = PyLong_AsLong(obj);
-	uftrace_trace_python_finish();
-	_exit(n);
-	return NULL;
-}
-
 #else /* UNIT_TEST */
 
 static PyObject *uftrace_trace_python(PyObject *self, PyObject *args)
@@ -994,11 +959,6 @@ static PyObject *uftrace_trace_python(PyObject *self, PyObject *args)
 	skip_first_frame = false;
 	code_tree = code_tree;
 
-	return NULL;
-}
-
-static PyObject *uftrace_trace_python_exit(PyObject *self, PyObject *obj)
-{
 	return NULL;
 }
 
@@ -1058,9 +1018,15 @@ TEST_CASE(python_filter)
 	struct uftrace_python_symbol sym = {
 		.name = "test.sym",
 	};
+	struct uftrace_python_symbol sym_mid = {
+		.name = "mid",
+	};
+	struct uftrace_python_symbol sym_out = {
+		.name = "mod.skip",
+	};
 	struct uftrace_python_filter *filter;
 
-	setenv("UFTRACE_FILTER", "^test", 1);
+	setenv("UFTRACE_FILTER", "^test;!.skip", 1);
 
 	init_filters();
 	TEST_EQ(list_empty(&filters), false);
@@ -1070,8 +1036,15 @@ TEST_CASE(python_filter)
 	TEST_EQ(match_filter(filter, "test.abc"), true);
 	TEST_EQ(match_filter(filter, "xyz.test"), false);
 
-	pr_dbg("apply filters\n");
+	pr_dbg("apply combined -F and -N filters\n");
+	TEST_EQ(apply_filters("call", &sym_mid, true), true);
 	TEST_EQ(apply_filters("call", &sym, true), false);
+	TEST_EQ(apply_filters("call", &sym_mid, true), false);
+	TEST_EQ(apply_filters("c_call", &sym_out, false), true);
+	TEST_EQ(apply_filters("c_return", &sym_out, false), true);
+	TEST_EQ(apply_filters("return", &sym_mid, true), false);
+	TEST_EQ(apply_filters("return", &sym, true), false);
+	TEST_EQ(apply_filters("return", &sym_mid, true), true);
 
 	remove_filters();
 

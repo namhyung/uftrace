@@ -36,6 +36,30 @@
 
 #define UFTRACE_PYTHON_MODULE_NAME "uftrace_python"
 #define UFTRACE_PYTHON_SYMTAB_NAME "python.fake"
+#define UFTRACE_PYTHON_SHMEM_PREFIX "/uftrace-python-"
+#define UFTRACE_PYTHON_SHMEM_DBG_PREFIX "/uftrace-python-dbg-"
+
+/* size of the python symbol table header (including the padding) */
+#define UFTRACE_PYTHON_SYMTAB_HDRSZ (48)
+
+/*
+ * Symbol table header in a shared memory.
+ *
+ * It consists of count and offset, but they are combined into a val for
+ * atomic update in case of multi-processing.  It also has some padding
+ * before the actual data, and it will be converted to comments when it
+ * writes the symtab to a file.
+ *
+ * The rest area in the shared memory is the content of the symbol file.
+ */
+union uftrace_python_symtab {
+	uint64_t val; /* for atomic update */
+	struct {
+		uint32_t count; /* number of symbols */
+		uint32_t offset; /* next position to write */
+	};
+	char padding[UFTRACE_PYTHON_SYMTAB_HDRSZ];
+};
 
 enum uftrace_symtype {
 	ST_UNKNOWN = '?',
