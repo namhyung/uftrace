@@ -1338,7 +1338,7 @@ static void parse_opt_file(int *argc, char ***argv, char *filename, struct uftra
 	/* re-initialize getopt as we start another round */
 	optind = 0;
 
-	if (file_argv[1][0] != '-') {
+	if (file_argc > 1 && file_argv[1][0] != '-') {
 		int orig_mode = opts->mode;
 
 		update_subcmd(opts, file_argv[1]);
@@ -2146,6 +2146,45 @@ TEST_CASE(option_parsing5)
 	TEST_STREQ(opts.exename, "hello");
 
 	free_opts(&opts);
+	return TEST_OK;
+}
+
+TEST_CASE(option_parsing6)
+{
+	const char *contents[] = { "", " \n", "# comment only\n" };
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(contents); i++) {
+		struct uftrace_opts opts = {
+			.mode = UFTRACE_MODE_INVALID,
+		};
+		char *argv[] = { "uftrace", "--opt-file", OPT_FILE, "hello" };
+		int argc = ARRAY_SIZE(argv);
+		int file_argc = argc;
+		char **file_argv = argv;
+		FILE *fp;
+
+		fp = fopen(OPT_FILE, "w");
+		TEST_NE(fp, NULL);
+		fputs(contents[i], fp);
+		fclose(fp);
+
+		parse_options(argc, argv, &opts);
+		TEST_STREQ(opts.opt_file, OPT_FILE);
+
+		pr_dbg("check option file without any option: %zu\n", i);
+		parse_opt_file(&file_argc, &file_argv, opts.opt_file, &opts);
+
+		unlink(OPT_FILE);
+
+		TEST_EQ(opts.mode, UFTRACE_MODE_INVALID);
+		TEST_EQ(file_argc, argc);
+		TEST_EQ(file_argv, (char **)argv);
+		TEST_EQ(opts.idx, 3);
+		TEST_STREQ(opts.exename, "hello");
+
+		free_opts(&opts);
+	}
 	return TEST_OK;
 }
 
