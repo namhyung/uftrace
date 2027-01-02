@@ -457,14 +457,14 @@ clean:
 	$(Q)$(RM) $(objdir)/utils/*.oy $(objdir)/python/*.oy
 	$(Q)$(RM) $(objdir)/gmon.out $(srcdir)/scripts/*.pyc $(TARGETS)
 	$(Q)$(RM) $(objdir)/uftrace-*.tar.gz $(objdir)/version.h
-	$(Q)find -name "*\.gcda" -o -name "*\.gcno" | xargs $(RM)
+	$(Q)find . -name "*\.gcda" -o -name "*\.gcno" | xargs $(RM)
 	$(Q)$(RM) coverage.info $(C_STR_OBJS)
 	@$(MAKE) -sC $(srcdir)/arch/$(ARCH) clean
 	@$(MAKE) -sC $(srcdir)/tests ARCH=$(ARCH) clean
 	@$(MAKE) -sC $(docdir) clean
 
 reset-coverage:
-	$(Q)find -name "*\.gcda" | xargs $(RM)
+	$(Q)find . -name "*\.gcda" | xargs $(RM)
 	$(Q)$(RM) coverage.info
 
 ctags:

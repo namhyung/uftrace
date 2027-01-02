@@ -587,8 +587,10 @@ static int fill_usageinfo(void *arg)
 		return -1;
 
 	dprintf(fha->fd, "usageinfo:lines=%d\n", NUM_USAGE_INFO);
-	dprintf(fha->fd, "usageinfo:systime=%lu.%06lu\n", r->ru_stime.tv_sec, r->ru_stime.tv_usec);
-	dprintf(fha->fd, "usageinfo:usrtime=%lu.%06lu\n", r->ru_utime.tv_sec, r->ru_utime.tv_usec);
+	dprintf(fha->fd, "usageinfo:systime=%lu.%06lu\n", r->ru_stime.tv_sec,
+		(unsigned long)r->ru_stime.tv_usec);
+	dprintf(fha->fd, "usageinfo:usrtime=%lu.%06lu\n", r->ru_utime.tv_sec,
+		(unsigned long)r->ru_utime.tv_usec);
 	dprintf(fha->fd, "usageinfo:ctxsw=%ld / %ld (voluntary / involuntary)\n", r->ru_nvcsw,
 		r->ru_nivcsw);
 	dprintf(fha->fd, "usageinfo:maxrss=%ld\n", r->ru_maxrss);
@@ -645,20 +647,12 @@ static int read_usageinfo(void *arg)
 static int fill_loadinfo(void *arg)
 {
 	struct fill_handler_arg *fha = arg;
-	FILE *fp = fopen("/proc/loadavg", "r");
-	float loadavg[3];
+	double loadavg[3];
 
-	if (fp == NULL)
+	if (getloadavg(loadavg, 3) != 3)
 		return -1;
-
-	if (fscanf(fp, "%f %f %f", &loadavg[0], &loadavg[1], &loadavg[2]) != 3) {
-		fclose(fp);
-		return -1;
-	}
 
 	dprintf(fha->fd, "loadinfo:%.02f / %.02f / %.02f\n", loadavg[0], loadavg[1], loadavg[2]);
-
-	fclose(fp);
 	return 0;
 }
 

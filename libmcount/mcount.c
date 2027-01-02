@@ -235,12 +235,17 @@ static const struct sigtable {
 	SIGTABLE_ENTRY(SIGBUS),	   SIGTABLE_ENTRY(SIGFPE),    SIGTABLE_ENTRY(SIGKILL),
 	SIGTABLE_ENTRY(SIGUSR1),   SIGTABLE_ENTRY(SIGSEGV),   SIGTABLE_ENTRY(SIGUSR2),
 	SIGTABLE_ENTRY(SIGPIPE),   SIGTABLE_ENTRY(SIGALRM),   SIGTABLE_ENTRY(SIGTERM),
-	SIGTABLE_ENTRY(SIGSTKFLT), SIGTABLE_ENTRY(SIGCHLD),   SIGTABLE_ENTRY(SIGCONT),
+	SIGTABLE_ENTRY(SIGSYS),	   SIGTABLE_ENTRY(SIGCHLD),   SIGTABLE_ENTRY(SIGCONT),
 	SIGTABLE_ENTRY(SIGSTOP),   SIGTABLE_ENTRY(SIGTSTP),   SIGTABLE_ENTRY(SIGTTIN),
 	SIGTABLE_ENTRY(SIGTTOU),   SIGTABLE_ENTRY(SIGURG),    SIGTABLE_ENTRY(SIGXCPU),
 	SIGTABLE_ENTRY(SIGXFSZ),   SIGTABLE_ENTRY(SIGVTALRM), SIGTABLE_ENTRY(SIGPROF),
-	SIGTABLE_ENTRY(SIGWINCH),  SIGTABLE_ENTRY(SIGIO),     SIGTABLE_ENTRY(SIGPWR),
-	SIGTABLE_ENTRY(SIGSYS),
+	SIGTABLE_ENTRY(SIGWINCH),  SIGTABLE_ENTRY(SIGIO),
+#ifdef SIGSTKFLT
+	SIGTABLE_ENTRY(SIGSTKFLT),
+#endif
+#ifdef SIGPWR
+	SIGTABLE_ENTRY(SIGPWR),
+#endif
 };
 
 #undef SIGTABLE_ENTRY
@@ -253,7 +258,9 @@ static int parse_sigspec(char *spec, struct uftrace_filter_setting *setting)
 	int off = 0;
 	const char *signame = NULL;
 	bool num_spec = false;
+#ifdef SIGRTMIN
 	char num_spec_str[16];
+#endif
 	struct uftrace_trigger tr = {
 		.flags = 0,
 	};
@@ -262,9 +269,11 @@ static int parse_sigspec(char *spec, struct uftrace_filter_setting *setting)
 		.sa_handler = mcount_signal_trigger,
 		.sa_flags = SA_RESTART,
 	};
+#ifdef SIGRTMIN
 	const char *sigrtm = "SIGRTM";
 	const char *sigrtmin = "SIGRTMIN";
 	const char *sigrtmax = "SIGRTMAX";
+#endif
 
 	pos = strchr(spec, '@');
 	if (pos == NULL)
@@ -296,6 +305,7 @@ static int parse_sigspec(char *spec, struct uftrace_filter_setting *setting)
 		}
 	}
 
+#ifdef SIGRTMIN
 	/* real-time signals */
 	if (!strncmp(spec, sigrtm + off, 6 - off)) {
 		if (!strncmp(spec, sigrtmin + off, 8 - off))
@@ -330,6 +340,7 @@ static int parse_sigspec(char *spec, struct uftrace_filter_setting *setting)
 		}
 		signame = num_spec_str;
 	}
+#endif /* SIGRTMIN */
 
 	if (sig == -1) {
 		pr_use("failed to parse signal: %s\n", spec);

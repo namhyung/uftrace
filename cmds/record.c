@@ -9,7 +9,6 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/personality.h>
@@ -1656,8 +1655,10 @@ static void print_child_time(char *elapsed_time)
 
 static void print_child_usage(struct rusage *ru)
 {
-	pr_out(" system time: %6lu.%06lu000 sec\n", ru->ru_stime.tv_sec, ru->ru_stime.tv_usec);
-	pr_out("   user time: %6lu.%06lu000 sec\n", ru->ru_utime.tv_sec, ru->ru_utime.tv_usec);
+	pr_out(" system time: %6lu.%06lu000 sec\n", ru->ru_stime.tv_sec,
+	       (unsigned long)ru->ru_stime.tv_usec);
+	pr_out("   user time: %6lu.%06lu000 sec\n", ru->ru_utime.tv_sec,
+	       (unsigned long)ru->ru_utime.tv_usec);
 }
 
 #define UFTRACE_MSG "Cannot trace '%s': No such executable file.\n"
