@@ -39,7 +39,9 @@ with open(sys.argv[0], "rb") as f:
     code = compile(f.read(), pathname, "exec")
 
 threading.setprofile(uftrace_python.thread_init)
+uftrace_python.hook_thread()
 try:
     uftrace_python.run(code, new_globals)
 finally:
+    uftrace_python.unhook_thread()
     threading.setprofile(None)

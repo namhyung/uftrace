@@ -132,10 +132,18 @@ static PyObject *uftrace_run(PyObject *self, PyObject *args);
 /* one-shot threading.setprofile() hook to install C-level profiler */
 static PyObject *uftrace_thread_init(PyObject *self, PyObject *args);
 
+/* install and restore _thread.start_new_thread() wrapper */
+static PyObject *uftrace_hook_thread(PyObject *self, PyObject *args);
+static PyObject *uftrace_unhook_thread(PyObject *self, PyObject *args);
+
 static __attribute__((used)) PyMethodDef uftrace_py_methods[] = {
 	{ "run", uftrace_run, METH_VARARGS, PyDoc_STR("run compiled python code with uftrace.") },
 	{ "thread_init", uftrace_thread_init, METH_VARARGS,
 	  PyDoc_STR("enable C-level uftrace profiling on a new thread.") },
+	{ "hook_thread", uftrace_hook_thread, METH_NOARGS,
+	  PyDoc_STR("hook _thread.start_new_thread for uftrace.") },
+	{ "unhook_thread", uftrace_unhook_thread, METH_NOARGS,
+	  PyDoc_STR("restore original _thread.start_new_thread.") },
 	{ NULL, NULL, 0, NULL },
 };
 
@@ -843,6 +851,10 @@ static void stop_profile_all(void)
 #endif
 }
 
+/* saved original _thread.start_new_thread and C trampoline for raw threads */
+static PyObject *orig_start_new_thread;
+static PyObject *run_thread_func;
+
 /* the name should be 'PyInit_' + <module name> */
 PyMODINIT_FUNC PyInit_uftrace_python(void)
 {
@@ -1252,6 +1264,210 @@ static PyObject *uftrace_thread_init(PyObject *self, PyObject *args)
 	Py_RETURN_NONE;
 }
 
+static PyObject *uftrace_run_thread(PyObject *self, PyObject *args)
+{
+	PyObject *func, *fargs, *fkwargs, *ret;
+	bool started = false;
+
+	if (!PyArg_ParseTuple(args, "OOO", &func, &fargs, &fkwargs))
+		return NULL;
+
+	if (cygprof_enter && cygprof_exit &&
+	    !__atomic_load_n(&tracing_finished, __ATOMIC_ACQUIRE)) {
+		PyEval_SetProfile(uftrace_profile_func, NULL);
+		started = true;
+	}
+
+	if (fkwargs == Py_None)
+		ret = PyObject_Call(func, fargs, NULL);
+	else
+		ret = PyObject_Call(func, fargs, fkwargs);
+
+	if (started)
+		stop_profile();
+
+	return ret;
+}
+
+static PyObject *uftrace_start_new_thread(PyObject *self, PyObject *args)
+{
+	PyObject *func, *fargs, *fkwargs = Py_None;
+	PyObject *orig, *trampoline;
+	PyObject *wrap_args, *call_args, *ret;
+
+	if (!PyArg_ParseTuple(args, "OO|O:start_new_thread", &func, &fargs, &fkwargs))
+		return NULL;
+
+	if (!PyCallable_Check(func)) {
+		PyErr_SetString(PyExc_TypeError, "first arg must be callable");
+		return NULL;
+	}
+	if (!PyTuple_Check(fargs)) {
+		PyErr_SetString(PyExc_TypeError, "2nd arg must be a tuple");
+		return NULL;
+	}
+	if (fkwargs != Py_None && !PyDict_Check(fkwargs)) {
+		PyErr_SetString(PyExc_TypeError, "optional 3rd arg must be a dictionary");
+		return NULL;
+	}
+
+	pthread_rwlock_rdlock(&code_lock);
+	orig = orig_start_new_thread;
+	trampoline = run_thread_func;
+	Py_XINCREF(orig);
+	Py_XINCREF(trampoline);
+	pthread_rwlock_unlock(&code_lock);
+
+	if (orig == NULL) {
+		Py_XDECREF(trampoline);
+		PyErr_SetString(PyExc_RuntimeError, "uftrace_python thread hook is not active");
+		return NULL;
+	}
+
+	if (trampoline == NULL || __atomic_load_n(&tracing_finished, __ATOMIC_ACQUIRE)) {
+		Py_XDECREF(trampoline);
+		ret = PyObject_CallObject(orig, args);
+		Py_DECREF(orig);
+		return ret;
+	}
+
+	wrap_args = PyTuple_Pack(3, func, fargs, fkwargs);
+	if (wrap_args == NULL) {
+		Py_DECREF(trampoline);
+		Py_DECREF(orig);
+		return NULL;
+	}
+
+	call_args = PyTuple_Pack(2, trampoline, wrap_args);
+	Py_DECREF(wrap_args);
+	Py_DECREF(trampoline);
+	if (call_args == NULL) {
+		Py_DECREF(orig);
+		return NULL;
+	}
+
+	ret = PyObject_CallObject(orig, call_args);
+	Py_DECREF(call_args);
+	Py_DECREF(orig);
+	return ret;
+}
+
+static PyMethodDef run_thread_def = {
+	"run_thread",
+	uftrace_run_thread,
+	METH_VARARGS,
+	PyDoc_STR("run a thread target with C-level uftrace profiling."),
+};
+
+static PyMethodDef start_new_thread_def = {
+	"start_new_thread",
+	uftrace_start_new_thread,
+	METH_VARARGS,
+	PyDoc_STR("start a new thread traced by uftrace."),
+};
+
+static PyObject *uftrace_hook_thread(PyObject *self, PyObject *args)
+{
+	PyObject *mod, *mod_name, *hook_fn, *orig, *trampoline;
+
+	mod = PyImport_ImportModule("_thread");
+	if (mod == NULL)
+		return NULL;
+
+	orig = PyObject_GetAttrString(mod, "start_new_thread");
+	if (orig == NULL) {
+		Py_DECREF(mod);
+		return NULL;
+	}
+
+	trampoline = PyCFunction_NewEx(&run_thread_def, NULL, NULL);
+	if (trampoline == NULL) {
+		Py_DECREF(orig);
+		Py_DECREF(mod);
+		return NULL;
+	}
+
+	mod_name = PyUnicode_FromString("_thread");
+	if (mod_name == NULL) {
+		Py_DECREF(trampoline);
+		Py_DECREF(orig);
+		Py_DECREF(mod);
+		return NULL;
+	}
+
+	hook_fn = PyCFunction_NewEx(&start_new_thread_def, NULL, mod_name);
+	Py_DECREF(mod_name);
+	if (hook_fn == NULL) {
+		Py_DECREF(trampoline);
+		Py_DECREF(orig);
+		Py_DECREF(mod);
+		return NULL;
+	}
+
+	pthread_rwlock_wrlock(&code_lock);
+	if (orig_start_new_thread != NULL) {
+		pthread_rwlock_unlock(&code_lock);
+		Py_DECREF(hook_fn);
+		Py_DECREF(trampoline);
+		Py_DECREF(orig);
+		Py_DECREF(mod);
+		Py_RETURN_NONE;
+	}
+	orig_start_new_thread = orig;
+	run_thread_func = trampoline;
+	pthread_rwlock_unlock(&code_lock);
+
+	if (PyObject_SetAttrString(mod, "start_new_thread", hook_fn) < 0) {
+		pthread_rwlock_wrlock(&code_lock);
+		orig = orig_start_new_thread;
+		trampoline = run_thread_func;
+		orig_start_new_thread = NULL;
+		run_thread_func = NULL;
+		pthread_rwlock_unlock(&code_lock);
+
+		Py_DECREF(hook_fn);
+		Py_XDECREF(trampoline);
+		Py_XDECREF(orig);
+		Py_DECREF(mod);
+		return NULL;
+	}
+
+	Py_DECREF(hook_fn);
+	Py_DECREF(mod);
+	Py_RETURN_NONE;
+}
+
+static PyObject *uftrace_unhook_thread(PyObject *self, PyObject *args)
+{
+	PyObject *mod, *orig, *trampoline;
+
+	pthread_rwlock_wrlock(&code_lock);
+	orig = orig_start_new_thread;
+	trampoline = run_thread_func;
+	orig_start_new_thread = NULL;
+	run_thread_func = NULL;
+	pthread_rwlock_unlock(&code_lock);
+
+	if (orig == NULL) {
+		Py_XDECREF(trampoline);
+		Py_RETURN_NONE;
+	}
+
+	mod = PyImport_ImportModule("_thread");
+	if (mod != NULL) {
+		if (PyObject_SetAttrString(mod, "start_new_thread", orig) < 0)
+			PyErr_Clear();
+		Py_DECREF(mod);
+	}
+	else {
+		PyErr_Clear();
+	}
+
+	Py_DECREF(orig);
+	Py_XDECREF(trampoline);
+	Py_RETURN_NONE;
+}
+
 static void __attribute__((destructor)) uftrace_trace_python_finish(void)
 {
 	const char *dirname;
@@ -1292,6 +1508,16 @@ static PyObject *uftrace_run(PyObject *self, PyObject *args)
 }
 
 static PyObject *uftrace_thread_init(PyObject *self, PyObject *args)
+{
+	return NULL;
+}
+
+static PyObject *uftrace_hook_thread(PyObject *self, PyObject *args)
+{
+	return NULL;
+}
+
+static PyObject *uftrace_unhook_thread(PyObject *self, PyObject *args)
 {
 	return NULL;
 }
