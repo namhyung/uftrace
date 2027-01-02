@@ -16,6 +16,7 @@
 
 #include <fcntl.h>
 #include <fnmatch.h>
+#include <pthread.h>
 #include <regex.h>
 #include <stdint.h>
 #include <sys/mman.h>
@@ -31,6 +32,10 @@
 
 /* RB tree of python_symbol to map code object to address */
 static struct rb_root code_tree = RB_ROOT;
+
+/* protect code_tree, symtab, dbg_info, filters, and shutdown state */
+static pthread_rwlock_t code_lock = PTHREAD_RWLOCK_INITIALIZER;
+static bool tracing_finished;
 
 /* name of the python script file it's running */
 static char *main_file;
@@ -558,8 +563,29 @@ static bool can_trace(bool caller_is_libcall, struct uftrace_python_symbol *sym)
 	return !caller_is_libcall;
 }
 
+static void atfork_prepare(void)
+{
+	pthread_rwlock_wrlock(&code_lock);
+}
+
+static void atfork_parent(void)
+{
+	pthread_rwlock_unlock(&code_lock);
+}
+
+static void atfork_child(void)
+{
+	pthread_rwlock_init(&code_lock, NULL);
+}
+
+static void register_atfork(void)
+{
+	pthread_atfork(atfork_prepare, atfork_parent, atfork_child);
+}
+
 static void init_uftrace(void)
 {
+	static pthread_once_t atfork_once = PTHREAD_ONCE_INIT;
 	const char *libcall = getenv("UFTRACE_PY_LIBCALL");
 	const char *pymain = getenv("UFTRACE_PYMAIN");
 	char *p;
@@ -567,6 +593,8 @@ static void init_uftrace(void)
 	/* check if it's loaded in a uftrace session */
 	if (getenv("UFTRACE_SHMEM") == NULL)
 		return;
+
+	pthread_once(&atfork_once, register_atfork);
 
 	if (getenv("UFTRACE_DEBUG")) {
 		debug = 1;
@@ -725,11 +753,17 @@ static bool is_frame_libcall(PyFrameObject *frame)
 		if (file_obj) {
 			const char *file_name = get_c_string(file_obj);
 
-			if (file_name == NULL)
+			if (file_name == NULL) {
 				PyErr_Clear();
-			else if (main_dir && !strncmp(file_name, main_dir, main_dir_len) &&
-				 file_name[main_dir_len] == '/')
-				is_main = true;
+			}
+			else {
+				pthread_rwlock_rdlock(&code_lock);
+				if (!tracing_finished && main_dir &&
+				    !strncmp(file_name, main_dir, main_dir_len) &&
+				    file_name[main_dir_len] == '/')
+					is_main = true;
+				pthread_rwlock_unlock(&code_lock);
+			}
 			Py_DECREF(file_obj);
 		}
 		else {
@@ -914,16 +948,39 @@ static char *get_c_funcname(PyObject *code)
 	return func_name;
 }
 
+static struct uftrace_python_symbol *find_python_symbol(const char *func_name)
+{
+	struct rb_node *node = code_tree.rb_node;
+
+	while (node) {
+		struct uftrace_python_symbol *iter;
+		int cmp;
+
+		iter = rb_entry(node, struct uftrace_python_symbol, node);
+		cmp = strcmp(iter->name, func_name);
+		if (cmp == 0)
+			return iter;
+		if (cmp < 0)
+			node = node->rb_left;
+		else
+			node = node->rb_right;
+	}
+
+	return NULL;
+}
+
 static struct uftrace_python_symbol *convert_function_addr(PyFrameObject *frame, PyObject *arg,
 							   bool is_pyfunc)
 {
 	struct rb_node *parent = NULL;
-	struct rb_node **p = &code_tree.rb_node;
+	struct rb_node **p;
 	struct uftrace_python_symbol *iter, *new_sym = NULL;
 	PyObject *code, *file_obj = NULL;
 	const char *file_name = NULL;
 	char *func_name;
 	bool is_main = false;
+	bool has_line = false;
+	int line = 0;
 	int cmp;
 
 	if (is_pyfunc) {
@@ -946,6 +1003,58 @@ static struct uftrace_python_symbol *convert_function_addr(PyFrameObject *frame,
 	if (func_name == NULL)
 		goto out;
 
+	pthread_rwlock_rdlock(&code_lock);
+	if (unlikely(tracing_finished)) {
+		pthread_rwlock_unlock(&code_lock);
+		free(func_name);
+		goto out;
+	}
+	iter = find_python_symbol(func_name);
+	pthread_rwlock_unlock(&code_lock);
+
+	if (iter != NULL) {
+		free(func_name);
+		new_sym = iter;
+		goto out;
+	}
+
+	if (is_pyfunc && PyObject_HasAttrString(code, "co_filename")) {
+		file_obj = PyObject_GetAttrString(code, "co_filename");
+		if (file_obj) {
+			file_name = get_c_string(file_obj);
+			if (file_name == NULL)
+				PyErr_Clear();
+		}
+		else {
+			PyErr_Clear();
+		}
+	}
+
+	if (need_dbg_info && file_name && PyObject_HasAttrString(code, "co_firstlineno")) {
+		PyObject *obj;
+
+		obj = PyObject_GetAttrString(code, "co_firstlineno");
+		if (obj) {
+			line = PyLong_AsLong(obj);
+			Py_DECREF(obj);
+			if (line == -1 && PyErr_Occurred())
+				PyErr_Clear();
+			else
+				has_line = true;
+		}
+		else {
+			PyErr_Clear();
+		}
+	}
+
+	pthread_rwlock_wrlock(&code_lock);
+	if (unlikely(tracing_finished)) {
+		pthread_rwlock_unlock(&code_lock);
+		free(func_name);
+		goto out;
+	}
+
+	p = &code_tree.rb_node;
 	while (*p) {
 		parent = *p;
 		iter = rb_entry(parent, struct uftrace_python_symbol, node);
@@ -953,6 +1062,7 @@ static struct uftrace_python_symbol *convert_function_addr(PyFrameObject *frame,
 		/* compare func_name */
 		cmp = strcmp(iter->name, func_name);
 		if (cmp == 0) {
+			pthread_rwlock_unlock(&code_lock);
 			free(func_name);
 			new_sym = iter;
 			goto out;
@@ -963,43 +1073,27 @@ static struct uftrace_python_symbol *convert_function_addr(PyFrameObject *frame,
 			p = &parent->rb_right;
 	}
 
-	if (main_dir && PyObject_HasAttrString(code, "co_filename")) {
-		file_obj = PyObject_GetAttrString(code, "co_filename");
-		if (file_obj) {
-			file_name = get_c_string(file_obj);
-
-			/* check if this function is from the same directory as the main script */
-			if (file_name && !strncmp(file_name, main_dir, main_dir_len) &&
-			    file_name[main_dir_len] == '/')
-				is_main = true;
-		}
-	}
+	/* check if this function is from the same directory as the main script */
+	if (file_name && main_dir && !strncmp(file_name, main_dir, main_dir_len) &&
+	    file_name[main_dir_len] == '/')
+		is_main = true;
 
 	new_sym = xmalloc(sizeof(*new_sym));
 	new_sym->addr = get_new_sym_addr(func_name, !is_main);
 	new_sym->name = func_name;
 	new_sym->flag = is_main ? 0 : UFT_PYSYM_F_LIBCALL;
 
-	if (need_dbg_info) {
-		if (file_name && PyObject_HasAttrString(code, "co_firstlineno")) {
-			PyObject *obj;
-			int line;
+	if (has_line) {
+		const char *dbg_file = file_name;
 
-			if (!strcmp(file_name, "<string>") && main_file)
-				file_name = main_file;
-
-			obj = PyObject_GetAttrString(code, "co_firstlineno");
-			if (obj) {
-				line = PyLong_AsLong(obj);
-				Py_DECREF(obj);
-
-				update_dbg_info(func_name, new_sym->addr, file_name, line);
-			}
-		}
+		if (!strcmp(dbg_file, "<string>") && main_file)
+			dbg_file = main_file;
+		update_dbg_info(func_name, new_sym->addr, dbg_file, line);
 	}
 
 	rb_link_node(&new_sym->node, parent, p);
 	rb_insert_color(&new_sym->node, &code_tree);
+	pthread_rwlock_unlock(&code_lock);
 
 out:
 	Py_XDECREF(file_obj);
@@ -1014,6 +1108,9 @@ static int uftrace_profile_func(PyObject *obj, PyFrameObject *frame, int what, P
 {
 	struct uftrace_python_symbol *sym;
 	bool is_pyfunc, is_entry;
+
+	if (unlikely(__atomic_load_n(&tracing_finished, __ATOMIC_ACQUIRE)))
+		return 0;
 
 	switch (what) {
 	case PyTrace_CALL:
@@ -1050,8 +1147,16 @@ static int uftrace_profile_func(PyObject *obj, PyFrameObject *frame, int what, P
 	if (sym == NULL)
 		return 0;
 
-	if (filter_mode != FILTER_MODE_NONE && apply_filters(is_entry, sym))
-		return 0;
+	if (filter_mode != FILTER_MODE_NONE) {
+		bool skip;
+
+		pthread_rwlock_rdlock(&code_lock);
+		skip = tracing_finished || apply_filters(is_entry, sym);
+		pthread_rwlock_unlock(&code_lock);
+
+		if (skip)
+			return 0;
+	}
 
 	if (can_trace_event(frame, sym, is_pyfunc)) {
 		if (is_entry)
@@ -1089,6 +1194,9 @@ static void __attribute__((destructor)) uftrace_trace_python_finish(void)
 	if (dirname == NULL)
 		dirname = UFTRACE_DIR_NAME;
 
+	pthread_rwlock_wrlock(&code_lock);
+	__atomic_store_n(&tracing_finished, true, __ATOMIC_RELEASE);
+
 	write_symtab(dirname);
 
 	if (need_dbg_info)
@@ -1100,6 +1208,8 @@ static void __attribute__((destructor)) uftrace_trace_python_finish(void)
 	main_file = NULL;
 	free(main_dir);
 	main_dir = NULL;
+
+	pthread_rwlock_unlock(&code_lock);
 }
 
 #else /* UNIT_TEST */
@@ -1108,6 +1218,8 @@ static PyObject *uftrace_run(PyObject *self, PyObject *args)
 {
 	/* just to suppress compiler warnings */
 	code_tree = code_tree;
+	code_lock = code_lock;
+	tracing_finished = false;
 	trace_depth = 0;
 
 	return NULL;
