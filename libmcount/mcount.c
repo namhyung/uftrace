@@ -1352,7 +1352,7 @@ void mcount_exit_filter_record(struct mcount_thread_data *mtdp, struct mcount_re
 		if (mcount_watchpoints)
 			save_watchpoint(mtdp, rstack, mcount_watchpoints);
 
-		if (((rstack->end_time - rstack->start_time > time_filter) &&
+		if (((rstack->end_time - rstack->start_time >= time_filter) &&
 		     (!mcount_triggers->caller_count || rstack->flags & MCOUNT_FL_CALLER)) ||
 		    rstack->flags & (MCOUNT_FL_WRITTEN | MCOUNT_FL_TRACE)) {
 			if (record_trace_data(mtdp, rstack, retval) < 0)
@@ -1397,7 +1397,7 @@ void mcount_exit_filter_record(struct mcount_thread_data *mtdp, struct mcount_re
 {
 	mtdp->record_idx--;
 
-	if (rstack->end_time - rstack->start_time > mcount_threshold ||
+	if (rstack->end_time - rstack->start_time >= mcount_threshold ||
 	    rstack->flags & MCOUNT_FL_WRITTEN) {
 		if (record_trace_data(mtdp, rstack, NULL) < 0)
 			pr_err("error during record");
@@ -2376,6 +2376,81 @@ TEST_CASE(mcount_estimate_return_depth)
 	}
 
 	cleanup_thread_data(mtdp);
+	mcount_cleanup();
+
+	return TEST_OK;
+}
+
+TEST_CASE(mcount_time_filter)
+{
+	const uint64_t start = 1000;
+	const struct {
+		uint64_t threshold; /* global time filter (-t) */
+		uint64_t filter_time; /* time filter in the trigger */
+		uint64_t duration;
+		bool recorded;
+	} test_data[] = {
+		/* no time filter, zero duration should be recorded */
+		{ 0, FILTER_NO_TIME, 0, true },
+		{ 0, FILTER_NO_TIME, 1, true },
+		/* only functions under the threshold should be dropped */
+		{ 100, FILTER_NO_TIME, 99, false },
+		{ 100, FILTER_NO_TIME, 100, true },
+		{ 100, FILTER_NO_TIME, 101, true },
+		/* time filter in the trigger precedes the global one */
+		{ 100, 50, 49, false },
+		{ 100, 50, 50, true },
+	};
+	struct mcount_shmem_buffer *shmem_buf;
+	struct uftrace_record *rec;
+	const size_t rec_size = 2 * sizeof(*rec);
+	uint64_t saved_threshold = mcount_threshold;
+	unsigned i;
+
+	setup_mcount_test();
+
+	shmem_buf = xmalloc(sizeof(*shmem_buf) + rec_size);
+	rec = (void *)shmem_buf->data;
+
+	for (i = 0; i < ARRAY_SIZE(test_data); i++) {
+		struct mcount_ret_stack rstack = {
+			.child_ip = 0x1234,
+			.start_time = start,
+			.end_time = start + test_data[i].duration,
+			.filter_time = FILTER_NO_TIME,
+		};
+		struct mcount_thread_data mt = {
+			.tid = 1,
+			.idx = 1,
+			.record_idx = 1,
+			.rstack = &rstack,
+			.filter.time = test_data[i].filter_time,
+			.shmem.nr_buf = 1,
+			.shmem.buffer = &shmem_buf,
+		};
+
+		memset(shmem_buf, 0, sizeof(*shmem_buf) + rec_size);
+		mcount_threshold = test_data[i].threshold;
+
+		pr_dbg("[%d] duration = %d, threshold = %d\n", i, (int)test_data[i].duration,
+		       (int)test_data[i].threshold);
+		mcount_exit_filter_record(&mt, &rstack, NULL);
+
+		if (!test_data[i].recorded) {
+			TEST_EQ(shmem_buf->size, 0);
+			continue;
+		}
+
+		/* it should have both of entry and exit */
+		TEST_EQ(shmem_buf->size, rec_size);
+		TEST_EQ((int)rec[0].type, UFTRACE_ENTRY);
+		TEST_EQ(rec[0].time, rstack.start_time);
+		TEST_EQ((int)rec[1].type, UFTRACE_EXIT);
+		TEST_EQ(rec[1].time, rstack.end_time);
+	}
+
+	free(shmem_buf);
+	mcount_threshold = saved_threshold;
 	mcount_cleanup();
 
 	return TEST_OK;
