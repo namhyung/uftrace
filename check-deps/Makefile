@@ -29,6 +29,10 @@ ifeq ($(shell pkg-config python3-embed --exists 2> /dev/null; echo $$?), 0)
   EMBED := -embed
 endif
 
+ifeq ($(shell uname -s),Darwin)
+  PYTHON_CONFIG := PYTHON="$(PYTHON)" $(CURDIR)/../misc/darwin-python.sh
+endif
+
 ifneq ($(O), )
   CHKDIR := $(O)/check-deps
 else
@@ -57,6 +61,16 @@ LDFLAGS_have_libtraceevent = $(shell pkg-config --libs  libtraceevent 2> /dev/nu
 CFLAGS_cc_has_mgeneral_regs_only = -mgeneral-regs-only
 CFLAGS_have_liblzma = $(shell pkg-config --cflags liblzma 2> /dev/null)
 LDFLAGS_have_liblzma = $(shell pkg-config --libs  liblzma 2> /dev/null)
+
+ifeq ($(shell uname -s),Darwin)
+# extension modules should not be linked to libpython
+CFLAGS_have_libpython3 = $(shell $(PYTHON_CONFIG) --cflags 2> /dev/null)
+LDFLAGS_have_libpython3 = -Wl,-undefined,dynamic_lookup
+
+# the system ncurses supports wide characters but has no pkg-config file
+CFLAGS_have_libncurses  = -D_XOPEN_SOURCE_EXTENDED
+LDFLAGS_have_libncurses = -lncurses
+endif
 
 check-build: $(CHECK_LIST)
 
