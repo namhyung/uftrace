@@ -1,5 +1,6 @@
 import os
 import sys
+import threading
 
 sys.argv = sys.argv[1:len(sys.argv)]
 
@@ -37,4 +38,8 @@ sys.path.insert(0, os.path.dirname(pathname))
 with open(sys.argv[0], "rb") as f:
     code = compile(f.read(), pathname, "exec")
 
-uftrace_python.run(code, new_globals)
+threading.setprofile(uftrace_python.thread_init)
+try:
+    uftrace_python.run(code, new_globals)
+finally:
+    threading.setprofile(None)

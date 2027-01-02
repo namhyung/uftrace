@@ -129,8 +129,13 @@ const struct uftrace_arch_ops uftrace_arch_ops = {};
 /* execute compiled code object with C-level profiling enabled */
 static PyObject *uftrace_run(PyObject *self, PyObject *args);
 
+/* one-shot threading.setprofile() hook to install C-level profiler */
+static PyObject *uftrace_thread_init(PyObject *self, PyObject *args);
+
 static __attribute__((used)) PyMethodDef uftrace_py_methods[] = {
 	{ "run", uftrace_run, METH_VARARGS, PyDoc_STR("run compiled python code with uftrace.") },
+	{ "thread_init", uftrace_thread_init, METH_VARARGS,
+	  PyDoc_STR("enable C-level uftrace profiling on a new thread.") },
 	{ NULL, NULL, 0, NULL },
 };
 
@@ -822,6 +827,22 @@ static void stop_profile(void)
 #endif
 }
 
+static void stop_profile_all(void)
+{
+#if PY_VERSION_HEX >= 0x030C0000
+	PyObject *exc;
+#endif
+
+	__atomic_store_n(&tracing_finished, true, __ATOMIC_RELEASE);
+#if PY_VERSION_HEX >= 0x030C0000
+	exc = PyErr_GetRaisedException();
+	PyEval_SetProfileAllThreads(NULL, NULL);
+	PyErr_SetRaisedException(exc);
+#else
+	stop_profile();
+#endif
+}
+
 /* the name should be 'PyInit_' + <module name> */
 PyMODINIT_FUNC PyInit_uftrace_python(void)
 {
@@ -833,6 +854,13 @@ PyMODINIT_FUNC PyInit_uftrace_python(void)
 	m = PyModule_Create(&uftrace_module);
 	if (m == NULL)
 		return NULL;
+
+#ifdef Py_GIL_DISABLED
+	if (PyUnstable_Module_SetGIL(m, Py_MOD_GIL_NOT_USED) < 0) {
+		Py_DECREF(m);
+		return NULL;
+	}
+#endif
 
 	init_uftrace();
 	return m;
@@ -1109,8 +1137,10 @@ static int uftrace_profile_func(PyObject *obj, PyFrameObject *frame, int what, P
 	struct uftrace_python_symbol *sym;
 	bool is_pyfunc, is_entry;
 
-	if (unlikely(__atomic_load_n(&tracing_finished, __ATOMIC_ACQUIRE)))
+	if (unlikely(__atomic_load_n(&tracing_finished, __ATOMIC_ACQUIRE))) {
+		stop_profile();
 		return 0;
+	}
 
 	switch (what) {
 	case PyTrace_CALL:
@@ -1181,9 +1211,45 @@ static PyObject *uftrace_run(PyObject *self, PyObject *args)
 	ret = PyEval_EvalCode(code, globals, globals);
 
 	if (cygprof_enter && cygprof_exit)
-		stop_profile();
+		stop_profile_all();
 
 	return ret;
+}
+
+static PyObject *uftrace_thread_init(PyObject *self, PyObject *args)
+{
+	PyObject *frame, *arg;
+	const char *event;
+	int what;
+
+	if (!PyArg_ParseTuple(args, "OsO", &frame, &event, &arg))
+		Py_RETURN_NONE;
+
+	if (unlikely(__atomic_load_n(&tracing_finished, __ATOMIC_ACQUIRE))) {
+		stop_profile();
+		Py_RETURN_NONE;
+	}
+
+	if (!strcmp(event, "call"))
+		what = PyTrace_CALL;
+	else if (!strcmp(event, "return"))
+		what = PyTrace_RETURN;
+	else if (!strcmp(event, "c_call"))
+		what = PyTrace_C_CALL;
+	else if (!strcmp(event, "c_return"))
+		what = PyTrace_C_RETURN;
+	else if (!strcmp(event, "c_exception"))
+		what = PyTrace_C_EXCEPTION;
+	else
+		Py_RETURN_NONE;
+
+	if (cygprof_enter && cygprof_exit) {
+		/* switch this thread immediately to the C-level profiler */
+		PyEval_SetProfile(uftrace_profile_func, NULL);
+		uftrace_profile_func(NULL, (PyFrameObject *)frame, what, arg);
+	}
+
+	Py_RETURN_NONE;
 }
 
 static void __attribute__((destructor)) uftrace_trace_python_finish(void)
@@ -1222,6 +1288,11 @@ static PyObject *uftrace_run(PyObject *self, PyObject *args)
 	tracing_finished = false;
 	trace_depth = 0;
 
+	return NULL;
+}
+
+static PyObject *uftrace_thread_init(PyObject *self, PyObject *args)
+{
 	return NULL;
 }
 
