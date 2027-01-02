@@ -2298,6 +2298,15 @@ static int do_main_loop(int ready[], struct uftrace_opts *opts, int pid)
 
 		if (pollfd.revents & (POLLERR | POLLHUP))
 			break;
+
+		/*
+		 * POLLHUP is not reported if nobody has opened the pipe.  Stop here
+		 * if the target is gone without loading libmcount.  Note that it's
+		 * the parent when --keep-pid is used.
+		 */
+		if (ret == 0 && list_empty(&tid_list_head) &&
+		    (child_exited || (opts->keep_pid && getppid() != pid)))
+			break;
 	}
 
 	ret = stop_tracing(&wd, opts);
