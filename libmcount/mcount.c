@@ -771,6 +771,43 @@ void mtd_dtor(void *arg)
 	uftrace_send_message(UFTRACE_MSG_TASK_END, &tmsg, sizeof(tmsg));
 }
 
+#ifdef __APPLE__
+/* this is used for the destructors of thread_local objects in C++ */
+extern void _tlv_atexit(void (*func)(void *arg), void *arg);
+
+static void mtd_tlv_dtor(void *arg)
+{
+	mtd_dtor(arg);
+	pthread_setspecific(mtd_key, NULL);
+}
+
+/*
+ * On macOS, thread-local variables can be freed before calling destructors of
+ * the pthread keys.  Use the separate API to access mtd safely.
+ */
+static int create_mtd_key(void)
+{
+	return pthread_key_create(&mtd_key, NULL);
+}
+
+static void register_mtd_dtor(struct mcount_thread_data *mtdp)
+{
+	/* mcount_cleanup() will handle the main thread, like on Linux */
+	if (!pthread_main_np())
+		_tlv_atexit(mtd_tlv_dtor, mtdp);
+}
+#else /* !__APPLE__ */
+static int create_mtd_key(void)
+{
+	return pthread_key_create(&mtd_key, mtd_dtor);
+}
+
+static void register_mtd_dtor(struct mcount_thread_data *mtdp)
+{
+	/* mtd_key has the destructor */
+}
+#endif /* __APPLE__ */
+
 void __mcount_guard_recursion(struct mcount_thread_data *mtdp)
 {
 	mtdp->recursion_marker = true;
@@ -937,6 +974,7 @@ struct mcount_thread_data *mcount_prepare(void)
 	prepare_shmem_buffer(mtdp);
 
 	pthread_setspecific(mtd_key, mtdp);
+	register_mtd_dtor(mtdp);
 
 	/* time should be get after session message sent */
 	tmsg.pid = getpid(), tmsg.tid = mcount_gettid(mtdp), tmsg.time = mcount_gettime();
@@ -2006,7 +2044,7 @@ static __used void mcount_startup(void)
 	outfp = stdout;
 	logfp = stderr;
 
-	if (pthread_key_create(&mtd_key, mtd_dtor))
+	if (create_mtd_key())
 		pr_err("cannot create mtd key");
 
 	logfd_str = getenv("UFTRACE_LOGFD");
@@ -2175,7 +2213,12 @@ static void mcount_cleanup(void)
 /*
  * external interfaces
  */
+#ifdef __APPLE__
+/* Mach-O doesn't support aliases, and only plthook code uses them */
+#define UFTRACE_ALIAS(_func) void _func(void *, void *)
+#else
 #define UFTRACE_ALIAS(_func) void uftrace_##_func(void *, void *) __alias(_func)
+#endif
 
 /* This is the historic startup routine for mcount but not used here. */
 void __visible_default __monstartup(unsigned long low, unsigned long high)

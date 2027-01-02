@@ -8,6 +8,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+
 /* This should be defined before #include "utils.h" */
 #define PR_FMT "mcount"
 #define PR_DOMAIN DBG_MCOUNT
@@ -794,7 +798,11 @@ void save_watchpoint(struct mcount_thread_data *mtdp, struct mcount_ret_stack *r
 	timestamp -= 1;
 
 	if (watchpoints & MCOUNT_WATCH_CPU) {
+#ifdef __APPLE__
+		int cpu = 0; /* not supported */
+#else
 		int cpu = sched_getcpu();
+#endif
 
 		if (mtdp->watch.cpu != cpu || init_watch) {
 			struct mcount_event *event = get_new_event(mtdp, rstack, sizeof(cpu));
@@ -1199,6 +1207,37 @@ struct uftrace_mmap *new_map(const char *path, uint64_t start, uint64_t end, con
 	return map;
 }
 
+#ifdef __APPLE__
+/*
+ * There's no /proc filesystem on macOS.  As python functions don't belong to
+ * any of the real mappings, it's enough to have an entry for the executable and
+ * a (fake) stack which is used to guess the kernel base address.
+ */
+void record_proc_maps(char *dirname, const char *sess_id, struct uftrace_sym_info *sinfo)
+{
+	static const char stack_map[] = "7ffffffde000-7ffffffff000 rw-p 00000000 00:00 0 [stack]";
+	const struct mach_header *mh = _dyld_get_image_header(0);
+	uint64_t start = (uintptr_t)mh;
+	struct uftrace_mmap *map;
+	char buf[PATH_MAX];
+	FILE *ofp;
+
+	snprintf(buf, sizeof(buf), "%s/sid-%s.map", dirname, sess_id);
+
+	ofp = fopen(buf, "w");
+	if (ofp == NULL)
+		pr_err("cannot open for writing maps file");
+
+	map = new_map(sinfo->filename, start, start + getpagesize(), "r-xp");
+	write_map(ofp, map, 0, 0, 0, 0);
+	fprintf(ofp, "%s\n", stack_map);
+	fclose(ofp);
+
+	sinfo->maps = map;
+	sinfo->exec_map = map;
+	sinfo->kernel_base = guess_kernel_base((char *)stack_map);
+}
+#else /* !__APPLE__ */
 void record_proc_maps(char *dirname, const char *sess_id, struct uftrace_sym_info *sinfo)
 {
 	FILE *ifp, *ofp;
@@ -1290,3 +1329,4 @@ void record_proc_maps(char *dirname, const char *sess_id, struct uftrace_sym_inf
 	fclose(ifp);
 	fclose(ofp);
 }
+#endif /* !__APPLE__ */

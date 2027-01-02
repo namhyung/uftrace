@@ -18,6 +18,8 @@ $(call allow-override,LD,$(CROSS_COMPILE)ld)
 
 uname_M := $(shell uname -m 2>/dev/null || echo not)
 
+uname_S := $(shell uname -s 2>/dev/null || echo not)
+
 ARCH ?= $(shell echo $(uname_M) | sed -e s/i.86/i386/ -e s/arm.*/arm/ )
 ifneq ($(findstring x86,$(ARCH)),)
   ifneq ($(findstring m32,$(CC) $(CFLAGS)),)
@@ -226,6 +228,14 @@ UFTRACE_HDRS := $(filter-out $(srcdir)/version.h,$(wildcard $(srcdir)/*.h $(srcd
 UFTRACE_HDRS += $(srcdir)/libmcount/mcount.h $(wildcard $(srcdir)/arch/$(ARCH)/*.h)
 
 LIBMCOUNT_SRCS := $(filter-out %-nop.c,$(wildcard $(srcdir)/libmcount/*.c))
+ifeq ($(uname_S),Darwin)
+# Only python tracing is supported on macOS for now.  Exclude files for tracing
+# ELF binaries, see libmcount/mcount-darwin.c for the replacement.
+DARWIN_EXCLUDES := dynamic event plthook pmu wrap
+LIBMCOUNT_SRCS  := $(filter-out $(DARWIN_EXCLUDES:%=$(srcdir)/libmcount/%.c),$(LIBMCOUNT_SRCS))
+else
+LIBMCOUNT_SRCS := $(filter-out %-darwin.c,$(LIBMCOUNT_SRCS))
+endif
 LIBMCOUNT_OBJS := $(patsubst $(srcdir)/%.c,$(objdir)/%.op,$(LIBMCOUNT_SRCS))
 LIBMCOUNT_FAST_OBJS := $(patsubst $(objdir)/%.op,$(objdir)/%-fast.op,$(LIBMCOUNT_OBJS))
 LIBMCOUNT_SINGLE_OBJS := $(patsubst $(objdir)/%.op,$(objdir)/%-single.op,$(LIBMCOUNT_OBJS))

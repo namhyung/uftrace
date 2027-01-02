@@ -11,6 +11,7 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <regex.h>
@@ -141,6 +142,42 @@ static __attribute__((used)) PyMethodDef uftrace_py_methods[] = {
 	{ NULL, NULL, 0, NULL },
 };
 
+#ifdef __APPLE__
+/*
+ * Library preloading is not reliable on macOS due to SIP, so load libmcount
+ * directly.  The path was set by uftrace record.
+ */
+static void find_libmcount_funcs(void)
+{
+	const char *path = getenv("UFTRACE_LIBMCOUNT");
+	void *handle;
+
+	if (path == NULL)
+		pr_err_ns("cannot find the path of libmcount\n");
+
+	handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+	if (handle == NULL)
+		pr_err_ns("cannot load libmcount: %s\n", dlerror());
+
+	cygprof_enter = dlsym(handle, "__cyg_profile_func_enter");
+	cygprof_exit = dlsym(handle, "__cyg_profile_func_exit");
+
+	if (cygprof_enter == NULL || cygprof_exit == NULL)
+		pr_err_ns("cannot find trace functions in %s\n", path);
+}
+
+static void *resize_shmem(int fd, void *addr, size_t old_size, size_t new_size)
+{
+	void *new_addr;
+
+	/* no mremap() on macOS, both mappings share the same contents */
+	new_addr = mmap(NULL, new_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (new_addr != MAP_FAILED)
+		munmap(addr, old_size);
+
+	return new_addr;
+}
+#else /* !__APPLE__ */
 static void *resize_shmem(int fd, void *addr, size_t old_size, size_t new_size)
 {
 	return mremap(addr, old_size, new_size, MREMAP_MAYMOVE);
@@ -198,6 +235,8 @@ static void find_libmcount_funcs(void)
 	free(line);
 	fclose(fp);
 }
+
+#endif /* __APPLE__ */
 
 static void init_symtab(void)
 {

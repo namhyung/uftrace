@@ -11,11 +11,17 @@
 #include <stdlib.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
-#include <sys/personality.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#ifdef __APPLE__
+#include <libproc.h>
+#include <sys/proc.h>
+#else
+#include <sys/personality.h>
+#endif
 
 #include "libmcount/mcount.h"
 #include "uftrace.h"
@@ -152,9 +158,12 @@ void put_libmcount_path(char *libpath)
 static void setup_child_environ(struct uftrace_opts *opts, int argc, char *argv[])
 {
 	char buf[PATH_MAX];
-	char *old_preload, *libpath;
+	char *libpath;
+#ifndef __APPLE__
+	char *old_preload;
+#endif
 
-#ifdef INSTALL_LIB_PATH
+#if defined(INSTALL_LIB_PATH) && !defined(__APPLE__)
 	if (!opts->lib_path) {
 		char *envbuf = getenv("LD_LIBRARY_PATH");
 
@@ -361,6 +370,15 @@ static void setup_child_environ(struct uftrace_opts *opts, int argc, char *argv[
 
 	pr_dbg("using %s library for tracing\n", libpath);
 
+#ifdef __APPLE__
+	/*
+	 * DYLD_INSERT_LIBRARIES is removed when it runs system binaries like
+	 * /usr/bin/env due to SIP.  Let uftrace_python module load the library.
+	 */
+	if (realpath(libpath, buf) == NULL)
+		pr_err("cannot find libmcount: %s", libpath);
+	setenv("UFTRACE_LIBMCOUNT", buf, 1);
+#else
 	old_preload = getenv("LD_PRELOAD");
 	if (old_preload) {
 		size_t len = strlen(libpath) + strlen(old_preload) + 2;
@@ -372,6 +390,7 @@ static void setup_child_environ(struct uftrace_opts *opts, int argc, char *argv[
 	}
 	else
 		setenv("LD_PRELOAD", libpath, 1);
+#endif
 
 	put_libmcount_path(libpath);
 	setenv("XRAY_OPTIONS", "patch_premain=false", 1);
@@ -455,6 +474,12 @@ int fill_file_header(struct uftrace_opts *opts, int status, struct rusage *rusag
 
 	if (read(efd, elf_ident, sizeof(elf_ident)) < 0)
 		goto close_efd;
+
+#ifdef __APPLE__
+	/* it's not an ELF binary, use the host info */
+	elf_ident[EI_DATA] = get_elf_endian();
+	elf_ident[EI_CLASS] = get_elf_class();
+#endif
 
 	strncpy(hdr.magic, UFTRACE_MAGIC_STR, UFTRACE_MAGIC_LEN);
 	hdr.version = UFTRACE_FILE_VERSION;
@@ -687,14 +712,22 @@ void *writer_thread(void *arg)
 	int i, dummy;
 	sigset_t sigset;
 
+#ifdef __APPLE__
+	pthread_setname_np("WriterThread");
+#else
 	pthread_setname_np(pthread_self(), "WriterThread");
+#endif
 
 	if (opts->rt_prio) {
 		struct sched_param param = {
 			.sched_priority = opts->rt_prio,
 		};
 
+#ifdef __APPLE__
+		if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &param) != 0)
+#else
 		if (sched_setscheduler(0, SCHED_FIFO, &param) < 0)
+#endif
 			pr_warn("set scheduling param failed\n");
 	}
 
@@ -1173,6 +1206,34 @@ static void flush_python_symtab_shmem(const char *dirname, int main_pid)
 	free(shmem_bufs);
 }
 
+#ifdef __APPLE__
+/* returns false if the process doesn't exist or is a zombie */
+static bool is_process_running(int pid)
+{
+	struct proc_bsdinfo info;
+
+	return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) == sizeof(info) &&
+	       info.pbi_status != SZOMB;
+}
+
+static void update_tid_list(void)
+{
+	struct tid_list *tl;
+
+	list_for_each_entry(tl, &tid_list_head, list) {
+		if (tl->exited || tl->tid < 0)
+			continue;
+
+		/*
+		 * It cannot check a single thread in other process.  So wait for
+		 * the process unless it received the TASK_END message.  Do not
+		 * check the tid as it can be same as pid of an unrelated process.
+		 */
+		if (!is_process_running(tl->pid))
+			tl->exited = true;
+	}
+}
+#else /* !__APPLE__ */
 static void update_tid_list(void)
 {
 	struct tid_list *tl;
@@ -1210,6 +1271,7 @@ static void update_tid_list(void)
 		close(fd);
 	}
 }
+#endif /* __APPLE__ */
 
 static bool check_tid_list(void)
 {
@@ -1378,6 +1440,9 @@ static void read_record_mmap(int pfd, const char *dirname, int bufsize)
 		tl->tid = tmsg.tid;
 
 		pr_dbg2("MSG FORK2: %d/%d\n", tl->pid, tl->tid);
+
+		/* it was pid of the parent, and tid is same as pid in the child */
+		tl->pid = tmsg.tid;
 
 		write_fork_info(dirname, &tmsg);
 		break;
@@ -1695,6 +1760,10 @@ static void print_child_usage(struct rusage *ru)
 	"Cannot trace script file: %s\n"                                                           \
 	"\tTo trace binaries run by the script, use --force option.\n"
 
+#define DARWIN_MSG                                                                                 \
+	"Cannot trace '%s': Not a python script\n"                                                 \
+	"\tOnly python scripts (starting with '#!' and python) are supported on macOS.\n"
+
 #ifndef EM_AARCH64
 #define EM_AARCH64 183
 #endif
@@ -1739,6 +1808,45 @@ static void find_in_path(char *exename, char *buf, size_t len)
 	strv_free(&strv);
 }
 
+#ifdef __APPLE__
+/* only python scripts are supported on macOS for now */
+static void check_binary(struct uftrace_opts *opts)
+{
+	static char interp[PATH_MAX]; // for opts->exename to be persistent
+	static char script[PATH_MAX];
+	char *exename;
+	char *p;
+
+	/* if it cannot be found in PATH, then fails inside */
+	if (!is_regular_executable(opts->exename)) {
+		find_in_path(opts->exename, script, sizeof(script));
+		opts->exename = script;
+	}
+
+	pr_dbg("checking script %s\n", opts->exename);
+
+	if (!check_script_file(opts->exename, interp, sizeof(interp)) ||
+	    strstr(interp, "python") == NULL)
+		pr_err_ns(DARWIN_MSG, opts->exename);
+
+#ifndef HAVE_LIBPYTHON3
+	pr_err_ns("Cannot trace '%s': uftrace is built without python support\n", opts->exename);
+#endif
+
+	opts->force = true;
+
+	/* ignore options */
+	exename = str_ltrim(interp);
+	p = strchr(exename, ' ');
+	if (p)
+		*p = '\0';
+
+	if (!is_regular_executable(exename))
+		pr_err_ns(UFTRACE_MSG, exename);
+
+	opts->exename = exename;
+}
+#else /* !__APPLE__ */
 static void check_binary(struct uftrace_opts *opts)
 {
 	int fd;
@@ -1840,6 +1948,8 @@ again:
 
 	close(fd);
 }
+
+#endif /* __APPLE__ */
 
 static void check_perf_event(struct uftrace_opts *opts)
 {
@@ -2295,6 +2405,15 @@ static int do_main_loop(int ready[], struct uftrace_opts *opts, int pid)
 			.events = POLLIN,
 		};
 
+#ifdef __APPLE__
+		/*
+		 * poll() on a FIFO doesn't report POLLHUP on macOS.  The rest of
+		 * data in the pipe will be handled in stop_tracing().
+		 */
+		if (child_exited)
+			break;
+#endif
+
 		ret = poll(&pollfd, 1, 1000);
 		if (ret < 0 && errno == EINTR)
 			continue;
@@ -2315,6 +2434,12 @@ static int do_main_loop(int ready[], struct uftrace_opts *opts, int pid)
 		if (ret == 0 && list_empty(&tid_list_head) &&
 		    (child_exited || (opts->keep_pid && getppid() != pid)))
 			break;
+
+#ifdef __APPLE__
+		/* SIGCHLD is not delivered when it's not the parent (--keep-pid) */
+		if (ret == 0 && opts->keep_pid && !list_empty(&tid_list_head) && check_tid_list())
+			break;
+#endif
 	}
 
 	ret = stop_tracing(&wd, opts);
@@ -2336,8 +2461,12 @@ static int do_child_exec(int ready[], struct uftrace_opts *opts, int argc, char 
 	close(ready[1]);
 	if (opts->no_randomize_addr) {
 		/* disable ASLR (Address Space Layout Randomization) */
+#ifdef __APPLE__
+		pr_dbg("disabling ASLR is not supported\n");
+#else
 		if (personality(ADDR_NO_RANDOMIZE) < 0)
 			pr_dbg("disabling ASLR failed\n");
+#endif
 	}
 
 	/*

@@ -13,7 +13,11 @@
 #include <link.h>
 #include <stdbool.h>
 #include <stdint.h>
+#ifdef __APPLE__
+#include <pthread.h>
+#else
 #include <sys/syscall.h>
+#endif
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
@@ -269,8 +273,22 @@ static inline unsigned mcount_getsize(struct uftrace_sym_info *sinfo, uint64_t a
 
 static inline int mcount_gettid(struct mcount_thread_data *mtdp)
 {
-	if (!mtdp->tid)
+	if (!mtdp->tid) {
+#ifdef __APPLE__
+		/* uftrace expects the main thread has same tid as its pid */
+		if (pthread_main_np()) {
+			mtdp->tid = getpid();
+		}
+		else {
+			uint64_t tid;
+
+			pthread_threadid_np(NULL, &tid);
+			mtdp->tid = tid;
+		}
+#else
 		mtdp->tid = syscall(SYS_gettid);
+#endif
+	}
 
 	return mtdp->tid;
 }
