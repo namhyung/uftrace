@@ -1,5 +1,6 @@
 import os
 import sys
+import threading
 
 sys.argv = sys.argv[1:len(sys.argv)]
 
@@ -25,11 +26,22 @@ else:
 # UFTRACE_PYMAIN must be set before importing uftrace_python
 import uftrace_python
 
-new_globals = globals()
-new_globals["__file__"] = pathname
+new_globals = {
+    "__name__": "__main__",
+    "__file__": pathname,
+    "__package__": None,
+    "__cached__": None,
+    "__builtins__": __builtins__,
+}
 sys.path.insert(0, os.path.dirname(pathname))
 
-code = open(sys.argv[0]).read()
-sys.setprofile(uftrace_python.trace)
-exec(code, new_globals)
-sys.setprofile(None)
+with open(sys.argv[0], "rb") as f:
+    code = compile(f.read(), pathname, "exec")
+
+threading.setprofile(uftrace_python.thread_init)
+uftrace_python.hook_thread()
+try:
+    uftrace_python.run(code, new_globals)
+finally:
+    uftrace_python.unhook_thread()
+    threading.setprofile(None)

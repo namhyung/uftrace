@@ -92,7 +92,7 @@ LIB_CFLAGS         = $(COMMON_CFLAGS) $(CFLAGS_$@) $(CFLAGS_lib)
 LIB_CFLAGS        += -fPIC -fvisibility=hidden -fno-omit-frame-pointer
 LIB_CFLAGS        += -fno-builtin -fno-tree-vectorize -DLIBMCOUNT
 TEST_CFLAGS        = $(COMMON_CFLAGS) -DUNIT_TEST
-PYTHON_CFLAGS      = $(COMMON_CFLAGS) -fPIC
+PYTHON_CFLAGS      = $(COMMON_CFLAGS) -fPIC -pthread
 
 UFTRACE_LDFLAGS    = $(COMMON_LDFLAGS) $(LDFLAGS_$@) $(LDFLAGS_uftrace) -lm
 DEMANGLER_LDFLAGS  = $(COMMON_LDFLAGS) $(LDFLAGS_$@) $(LDFLAGS_demangler)
