@@ -17,6 +17,12 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef __APPLE__
+#include <crt_externs.h>
+#include <mach/mach.h>
+#include <sys/sysctl.h>
+#endif
+
 #include "libmcount/mcount.h"
 #include "uftrace.h"
 #include "utils/filter.h"
@@ -164,6 +170,26 @@ static int read_exit_status(void *arg)
 }
 
 /* read command line arguments separated by NUL character, returns the length or -1 */
+#ifdef __APPLE__
+static int read_self_cmdline(char *buf, size_t size)
+{
+	char **argv = *_NSGetArgv();
+	int argc = *_NSGetArgc();
+	size_t len = 0;
+	int i;
+
+	for (i = 0; i < argc; i++) {
+		size_t arglen = strlen(argv[i]) + 1;
+
+		if (len + arglen > size)
+			break;
+
+		memcpy(buf + len, argv[i], arglen);
+		len += arglen;
+	}
+	return len ?: -1;
+}
+#else
 static int read_self_cmdline(char *buf, size_t size)
 {
 	FILE *fp;
@@ -183,6 +209,7 @@ static int read_self_cmdline(char *buf, size_t size)
 
 	return ret;
 }
+#endif
 
 static int fill_cmdline(void *arg)
 {
@@ -310,6 +337,26 @@ static int read_cpuinfo(void *arg)
 }
 
 /* total and free memory size in KB */
+#ifdef __APPLE__
+static int read_mem_size(long *total, long *free)
+{
+	uint64_t memsize;
+	size_t len = sizeof(memsize);
+	vm_statistics64_data_t vm;
+	mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+
+	if (sysctlbyname("hw.memsize", &memsize, &len, NULL, 0) < 0)
+		return -1;
+
+	if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &count) !=
+	    KERN_SUCCESS)
+		return -1;
+
+	*total = memsize / 1024;
+	*free = (uint64_t)vm.free_count * getpagesize() / 1024;
+	return 0;
+}
+#else
 static int read_mem_size(long *total, long *free)
 {
 	char buf[PATH_MAX];
@@ -330,6 +377,7 @@ static int read_mem_size(long *total, long *free)
 	fclose(fp);
 	return 0;
 }
+#endif
 
 static int fill_meminfo(void *arg)
 {
@@ -425,6 +473,18 @@ static int fill_osinfo(void *arg)
 		fclose(fp);
 		return ret;
 	}
+
+#ifdef __APPLE__
+	{
+		char version[32];
+		size_t len = sizeof(version);
+
+		if (!sysctlbyname("kern.osproductversion", version, &len, NULL, 0)) {
+			dprintf(fha->fd, "osinfo:distro=\"macOS %s\"\n", version);
+			return 0;
+		}
+	}
+#endif
 
 	dprintf(fha->fd, "osinfo:distro=\"Unknown\"\n");
 	return 0;
@@ -614,7 +674,12 @@ static int fill_usageinfo(void *arg)
 		(unsigned long)r->ru_utime.tv_usec);
 	dprintf(fha->fd, "usageinfo:ctxsw=%ld / %ld (voluntary / involuntary)\n", r->ru_nvcsw,
 		r->ru_nivcsw);
+#ifdef __APPLE__
+	/* it's in bytes on macOS */
+	dprintf(fha->fd, "usageinfo:maxrss=%ld\n", r->ru_maxrss / 1024);
+#else
 	dprintf(fha->fd, "usageinfo:maxrss=%ld\n", r->ru_maxrss);
+#endif
 	dprintf(fha->fd, "usageinfo:pagefault=%ld / %ld (major / minor)\n", r->ru_majflt,
 		r->ru_minflt);
 	dprintf(fha->fd, "usageinfo:iops=%ld / %ld (read / write)\n", r->ru_inblock, r->ru_oublock);

@@ -1,6 +1,21 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+
+int arch_fill_cpuinfo_model(int fd)
+{
+	char brand[256];
+	size_t len = sizeof(brand);
+
+	if (sysctlbyname("machdep.cpu.brand_string", brand, &len, NULL, 0) < 0)
+		return -1;
+
+	dprintf(fd, "cpuinfo:desc=ARM64 (%s)\n", brand);
+	return 0;
+}
+#else /* !__APPLE__ */
 int arch_fill_cpuinfo_model(int fd)
 {
 	char buf[1024];
@@ -25,3 +40,4 @@ int arch_fill_cpuinfo_model(int fd)
 	fclose(fp);
 	return ret;
 }
+#endif /* !__APPLE__ */

@@ -1,9 +1,11 @@
 #include <fcntl.h>
-#include <linux/magic.h>
-#include <mntent.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef __linux__
+#include <linux/magic.h>
+#include <mntent.h>
 #include <sys/vfs.h>
+#endif
 
 /* This should be defined before #include "utils.h" */
 #define PR_FMT "kernel"
@@ -22,6 +24,7 @@
 
 static char *TRACING_DIR = NULL;
 
+#ifdef __linux__
 static bool find_tracing_dir(void)
 {
 	FILE *fp;
@@ -59,6 +62,12 @@ static bool find_tracing_dir(void)
 
 	return true;
 }
+#else /* !__linux__ */
+static bool find_tracing_dir(void)
+{
+	return false;
+}
+#endif
 
 char *get_tracing_file(const char *name)
 {
