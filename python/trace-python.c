@@ -11,6 +11,7 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <regex.h>
@@ -141,6 +142,47 @@ static __attribute__((used)) PyMethodDef uftrace_py_methods[] = {
 	{ NULL, NULL, 0, NULL },
 };
 
+#ifdef __APPLE__
+/*
+ * Library preloading is not reliable on macOS due to SIP, so load libmcount
+ * directly.  The path was set by uftrace record.
+ */
+static void find_libmcount_funcs(void)
+{
+	const char *path = getenv("UFTRACE_LIBMCOUNT");
+	void *handle;
+
+	if (path == NULL)
+		pr_err_ns("cannot find the path of libmcount\n");
+
+	handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+	if (handle == NULL)
+		pr_err_ns("cannot load libmcount: %s\n", dlerror());
+
+	cygprof_enter = dlsym(handle, "__cyg_profile_func_enter");
+	cygprof_exit = dlsym(handle, "__cyg_profile_func_exit");
+
+	if (cygprof_enter == NULL || cygprof_exit == NULL)
+		pr_err_ns("cannot find trace functions in %s\n", path);
+}
+
+static void *resize_shmem(int fd, void *addr, size_t old_size, size_t new_size)
+{
+	void *new_addr;
+
+	/* no mremap() on macOS, both mappings share the same contents */
+	new_addr = mmap(NULL, new_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (new_addr != MAP_FAILED)
+		munmap(addr, old_size);
+
+	return new_addr;
+}
+#else /* !__APPLE__ */
+static void *resize_shmem(int fd, void *addr, size_t old_size, size_t new_size)
+{
+	return mremap(addr, old_size, new_size, MREMAP_MAYMOVE);
+}
+
 static void find_cygprof_funcs(const char *filename, unsigned long base_addr)
 {
 	struct uftrace_elf_data elf;
@@ -193,6 +235,8 @@ static void find_libmcount_funcs(void)
 	free(line);
 	fclose(fp);
 }
+
+#endif /* __APPLE__ */
 
 static void init_symtab(void)
 {
@@ -250,7 +294,7 @@ static uint32_t get_new_sym_addr(const char *name, bool is_libcall)
 			pr_err("failed to resize the shared memory for %s", uftrace_shmem_name);
 
 		/* remap the symbol table, this might result in a new address  */
-		data = mremap(symtab, uftrace_symtab_size, new_symtab_size, MREMAP_MAYMOVE);
+		data = resize_shmem(uftrace_shmem_fd, symtab, uftrace_symtab_size, new_symtab_size);
 		if (data == MAP_FAILED)
 			pr_err("failed to mmap shared memory for %s", uftrace_shmem_name);
 
@@ -375,7 +419,8 @@ static void update_dbg_info(const char *name, uint64_t addr, const char *file, i
 			pr_err("failed to resize the shared memory for %s", uftrace_shmem_dbg_name);
 
 		/* remap the debug info, this might result in a new address  */
-		data = mremap(dbg_info, uftrace_dbginfo_size, new_dbginfo_size, MREMAP_MAYMOVE);
+		data = resize_shmem(uftrace_shmem_dbg_fd, dbg_info, uftrace_dbginfo_size,
+				    new_dbginfo_size);
 		if (data == MAP_FAILED)
 			pr_err("failed to mmap shared memory for %s", uftrace_shmem_dbg_name);
 

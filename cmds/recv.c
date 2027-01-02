@@ -7,8 +7,10 @@
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
+#ifdef __linux__
 #include <sys/epoll.h>
 #include <sys/signalfd.h>
+#endif
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -18,6 +20,15 @@
 #include "utils/list.h"
 #include "utils/utils.h"
 
+#ifndef SOL_TCP
+#define SOL_TCP IPPROTO_TCP
+#endif
+
+#ifndef SOCK_CLOEXEC
+#define SOCK_CLOEXEC 0
+#endif
+
+#ifdef __linux__
 struct client_data {
 	struct list_head list;
 	int sock;
@@ -73,6 +84,8 @@ static int signal_fd(struct uftrace_opts *opts)
 
 	return fd;
 }
+
+#endif /* __linux__ */
 
 /* client (record) side API */
 int setup_client_socket(struct uftrace_opts *opts)
@@ -342,6 +355,7 @@ void send_trace_end(int sock)
 }
 
 /* server (recv) side API */
+#ifdef __linux__
 static struct client_data *find_client(int sock)
 {
 	struct client_data *c;
@@ -768,8 +782,15 @@ int command_recv(int argc, char *argv[], struct uftrace_opts *opts)
 	close(sock);
 	return 0;
 }
+#else /* !__linux__ */
+int command_recv(int argc, char *argv[], struct uftrace_opts *opts)
+{
+	pr_warn("recv command is only supported on Linux\n");
+	return -1;
+}
+#endif /* __linux__ */
 
-#ifdef UNIT_TEST
+#if defined(UNIT_TEST) && defined(__linux__)
 static int read_file_content(const char *path, void *buf, size_t len)
 {
 	int fd = open(path, O_RDONLY);

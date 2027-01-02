@@ -31,6 +31,9 @@ if test -z "${GIT_VERSION}" -a -n "${FILE_VERSION}"; then
 fi
 
 DEPS=" ${ARCH}"
+if [ "$(uname -s)" = "Darwin" ]; then
+    DEPS="${DEPS} macos"
+fi
 if test -f ${SRCDIR}/check-deps/have_libdw; then
     DEPS="${DEPS} dwarf"
 fi

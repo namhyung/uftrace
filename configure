@@ -1,10 +1,17 @@
 #!/usr/bin/env bash
 #-*- mode: shell-script; -*-
 
-if [ $(uname -s) != "Linux" ]; then
-    echo "uftrace is only supported on Linux"
-    exit
-fi
+case $(uname -s) in
+    Linux)
+        ;;
+    Darwin)
+        echo "uftrace on macOS supports tracing python scripts only"
+        ;;
+    *)
+        echo "uftrace is only supported on Linux (and macOS for python)"
+        exit 1
+        ;;
+esac
 
 prefix=/usr/local
 
@@ -56,6 +63,7 @@ usage() {
                         e.g. CC is overridden by \$(CROSS_COMPILE)gcc
     CFLAGS              C compiler flags
     LDFLAGS             linker flags
+    PYTHON              Python interpreter to trace (macOS only, default: python3)
 "
     exit 1
 }
@@ -105,7 +113,7 @@ done
 
 if [ -z "$ARCH" ]; then
     uname_M=$(uname -m 2>/dev/null || echo not)
-    ARCH=$(echo $uname_M | sed -e s/i.86/i386/ -e s/arm.*/arm/ )
+    ARCH=$(echo $uname_M | sed -e s/i.86/i386/ -e s/arm64/aarch64/ -e s/arm.*/arm/ )
 fi
 if [ "$ARCH" = "x86_64" -o "$ARCH" = "x86" ]; then
     if echo "$CC $CFLAGS" | grep -w "\-m32" > /dev/null; then
@@ -177,6 +185,10 @@ MAKEFLAGS=
 MAKEOVERRIDES=
 
 export CC CFLAGS LD LDFLAGS
+
+if [ "$(uname -s)" = "Darwin" ]; then
+    export PYTHON=${PYTHON:-python3}
+fi
 
 check_command() {
 	if ! command -v $1 &>/dev/null
@@ -275,6 +287,7 @@ override AR     := $AR
 override CFLAGS  = $CFLAGS
 override LDFLAGS = $LDFLAGS
 override ANDROID = $ANDROID
+override PYTHON := $PYTHON
 
 override srcdir := $srcdir
 override objdir := $objdir

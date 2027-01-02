@@ -22,7 +22,13 @@
 #include <pthread.h>
 
 /* python library name for python3 */
+#if defined(LIBPYTHON_PATH)
+static const char libpython[] = LIBPYTHON_PATH;
+#elif defined(__APPLE__)
+static const char libpython[] = "libpython" stringify(LIBPYTHON_VERSION) ".dylib";
+#else
 static const char libpython[] = "libpython" stringify(LIBPYTHON_VERSION) ".so";
+#endif
 
 /* python library handle returned by dlopen() */
 static void *python_handle;

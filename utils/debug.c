@@ -189,6 +189,50 @@ static const char *get_color(char code)
 	return TERM_COLOR_NORMAL;
 }
 
+#ifdef __APPLE__
+/* printf() on macOS doesn't support "%m", replace it with the error message */
+static void print_fmt(FILE *fp, const char *fmt, va_list ap)
+{
+	int saved_errno = errno;
+	char errbuf[256];
+	char buf[2048];
+	size_t pos = 0;
+	const char *p, *s;
+
+	if (strstr(fmt, "%m") == NULL) {
+		vfprintf(fp, fmt, ap);
+		return;
+	}
+
+	for (p = fmt; *p && pos < sizeof(buf) - 2; p++) {
+		if (*p != '%' || p[1] == '\0') {
+			buf[pos++] = *p;
+			continue;
+		}
+
+		p++;
+		if (*p != 'm') {
+			/* this also handles "%%" followed by 'm' */
+			buf[pos++] = '%';
+			buf[pos++] = *p;
+			continue;
+		}
+
+		s = uftrace_strerror(saved_errno, errbuf, sizeof(errbuf));
+		while (*s && pos < sizeof(buf) - 2) {
+			if (*s == '%')
+				buf[pos++] = '%';
+			buf[pos++] = *s++;
+		}
+	}
+	buf[pos] = '\0';
+
+	vfprintf(fp, buf, ap);
+}
+#else
+#define print_fmt(fp, fmt, ap) vfprintf(fp, fmt, ap)
+#endif
+
 void __pr_dbg(const char *fmt, ...)
 {
 	va_list ap;
@@ -196,7 +240,7 @@ void __pr_dbg(const char *fmt, ...)
 	color(TERM_COLOR_GRAY, logfp);
 
 	va_start(ap, fmt);
-	vfprintf(logfp, fmt, ap);
+	print_fmt(logfp, fmt, ap);
 	va_end(ap);
 
 	color(TERM_COLOR_RESET, logfp);
@@ -209,7 +253,7 @@ void __pr_err(const char *fmt, ...)
 	color(TERM_COLOR_RED, logfp);
 
 	va_start(ap, fmt);
-	vfprintf(logfp, fmt, ap);
+	print_fmt(logfp, fmt, ap);
 	va_end(ap);
 
 	color(TERM_COLOR_RESET, logfp);
@@ -227,7 +271,7 @@ void __pr_err_s(const char *fmt, ...)
 	color(TERM_COLOR_RED, logfp);
 
 	va_start(ap, fmt);
-	vfprintf(logfp, fmt, ap);
+	print_fmt(logfp, fmt, ap);
 	va_end(ap);
 
 	fprintf(logfp, ": %s\n", uftrace_strerror(saved_errno, buf, sizeof(buf)));
@@ -245,7 +289,7 @@ void __pr_warn(const char *fmt, ...)
 	color(TERM_COLOR_YELLOW, logfp);
 
 	va_start(ap, fmt);
-	vfprintf(logfp, fmt, ap);
+	print_fmt(logfp, fmt, ap);
 	va_end(ap);
 
 	color(TERM_COLOR_RESET, logfp);
@@ -256,7 +300,7 @@ void __pr_out(const char *fmt, ...)
 	va_list ap;
 
 	va_start(ap, fmt);
-	vfprintf(outfp, fmt, ap);
+	print_fmt(outfp, fmt, ap);
 	va_end(ap);
 }
 
@@ -269,7 +313,7 @@ void __pr_color(char code, const char *fmt, ...)
 	color(sc, outfp);
 
 	va_start(ap, fmt);
-	vfprintf(outfp, fmt, ap);
+	print_fmt(outfp, fmt, ap);
 	va_end(ap);
 
 	color(ec, outfp);

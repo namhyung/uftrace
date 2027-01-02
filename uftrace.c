@@ -1712,7 +1712,12 @@ int main(int argc, char *argv[])
 		.patt_type = PATT_REGEX,
 		.show_args = true,
 		.callsite = true,
+#ifdef __APPLE__
+		/* CLOCK_MONOTONIC has only usec resolution on macOS */
+		.clock = "mono_raw",
+#else
 		.clock = "mono",
+#endif
 	};
 	int ret = -1;
 	char *pager = NULL;

@@ -8,7 +8,11 @@
 #include "utils/shmem.h"
 #include "utils/utils.h"
 
-#ifdef __ANDROID__
+/*
+ * macOS has shm_open() but the name is limited to 31 characters and there is
+ * no way to list existing objects.  So use regular files like on Android.
+ */
+#if defined(__ANDROID__) || defined(__APPLE__)
 
 const char *uftrace_shmem_root(void)
 {
@@ -16,7 +20,15 @@ const char *uftrace_shmem_root(void)
 
 	if (uftrace_dir[0] == 0) {
 		const char *tmpdir;
+#ifdef __APPLE__
+		char user_dir[PATH_MAX];
+#endif
 		tmpdir = getenv("TMPDIR");
+#ifdef __APPLE__
+		/* use the private directory of the user rather than /tmp */
+		if (!tmpdir && confstr(_CS_DARWIN_USER_TEMP_DIR, user_dir, sizeof(user_dir)) > 0)
+			tmpdir = user_dir;
+#endif
 		if (!tmpdir)
 			tmpdir = "/tmp";
 
@@ -42,7 +54,8 @@ int uftrace_shmem_open(const char *name, int oflag, mode_t mode)
 	if (asprintf(&fname, "%s/%s", uftrace_dir, name) < 0)
 		return -1;
 
-	fd = open(fname, oflag, mode);
+	/* do not follow a symlink made by others, shm_open() does the same */
+	fd = open(fname, oflag | O_NOFOLLOW, mode);
 	if (fd >= 0) {
 		int flags = fcntl(fd, F_GETFD, 0);
 		flags |= FD_CLOEXEC;
@@ -75,7 +88,7 @@ int uftrace_shmem_unlink(const char *name)
 	return status;
 }
 
-#else /* ! __ANDROID__ */
+#else /* ! __ANDROID__ && ! __APPLE__ */
 
 #include <sys/mman.h>
 

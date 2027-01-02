@@ -8,6 +8,10 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+
 #ifdef HAVE_LIBUNWIND
 #define UNW_LOCAL_ONLY
 #include <libunwind.h>
@@ -376,7 +380,13 @@ char *read_exename(void)
 	static char exename[PATH_MAX];
 
 	if (!*exename) {
+#ifdef __APPLE__
+		uint32_t size = sizeof(exename);
+
+		len = _NSGetExecutablePath(exename, &size) ? -1 : (int)strlen(exename);
+#else
 		len = readlink("/proc/self/exe", exename, sizeof(exename) - 1);
+#endif
 		if (len < 0)
 			pr_err("cannot read executable name");
 
@@ -394,7 +404,9 @@ static const struct {
 } trace_clocks[] = {
 	{ "mono", CLOCK_MONOTONIC },
 	{ "mono_raw", CLOCK_MONOTONIC_RAW },
+#ifdef CLOCK_BOOTTIME
 	{ "boot", CLOCK_BOOTTIME },
+#endif
 	{ "realtime", CLOCK_REALTIME },
 };
 
@@ -977,9 +989,17 @@ void free_parsed_cmdline(char **argv)
  */
 char *absolute_dirname(const char *path, char *resolved_path)
 {
+	char *dir;
+
 	if (realpath(path, resolved_path) == NULL)
 		return NULL;
-	dirname(resolved_path);
+
+	/*
+	 * dirname() may modify the input or return a separate buffer.
+	 * It's ok to call memmove() even if they are the same.
+	 */
+	dir = dirname(resolved_path);
+	memmove(resolved_path, dir, strlen(dir) + 1);
 
 	return resolved_path;
 }

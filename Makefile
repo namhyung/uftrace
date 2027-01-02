@@ -18,7 +18,9 @@ $(call allow-override,LD,$(CROSS_COMPILE)ld)
 
 uname_M := $(shell uname -m 2>/dev/null || echo not)
 
-ARCH ?= $(shell echo $(uname_M) | sed -e s/i.86/i386/ -e s/arm.*/arm/ )
+uname_S := $(shell uname -s 2>/dev/null || echo not)
+
+ARCH ?= $(shell echo $(uname_M) | sed -e s/i.86/i386/ -e s/arm64/aarch64/ -e s/arm.*/arm/ )
 ifneq ($(findstring x86,$(ARCH)),)
   ifneq ($(findstring m32,$(CC) $(CFLAGS)),)
     override ARCH := i386
@@ -62,11 +64,18 @@ COMMON_CFLAGS += -W -Wall -Wno-unused-parameter -Wno-missing-field-initializers
 COMMON_CFLAGS += -Wdeclaration-after-statement -Wstrict-prototypes
 COMMON_CFLAGS += -Wno-array-bounds
 
+ifeq ($(uname_S),Darwin)
+# replacement of missing system headers
+COMMON_CFLAGS  += -D_DARWIN_C_SOURCE -I$(srcdir)/utils/darwin
+COMMON_CFLAGS  += -include $(srcdir)/utils/darwin/compat.h -Wno-string-plus-int
+COMMON_LDFLAGS := -pthread $(LDFLAGS)
+else
 COMMON_LDFLAGS := -ldl -pthread -Wl,-z,noexecstack $(LDFLAGS)
 ifeq ($(ANDROID),)
 COMMON_LDFLAGS += -lrt
 else
 COMMON_LDFLAGS += -landroid
+endif
 endif
 
 ifneq ($(elfdir),)
@@ -99,7 +108,10 @@ DEMANGLER_LDFLAGS  = $(COMMON_LDFLAGS) $(LDFLAGS_$@) $(LDFLAGS_demangler)
 SYMBOLS_LDFLAGS    = $(COMMON_LDFLAGS) $(LDFLAGS_$@) $(LDFLAGS_symbols)
 DBGINFO_LDFLAGS    = $(COMMON_LDFLAGS) $(LDFLAGS_$@) $(LDFLAGS_dbginfo)
 BENCH_LDFLAGS      = -Wl,-z,noexecstack $(LDFLAGS_$@) $(LDFLAGS_bench)
-LIB_LDFLAGS        = $(COMMON_LDFLAGS) $(LDFLAGS_$@) $(LDFLAGS_lib) -Wl,--no-undefined
+LIB_LDFLAGS        = $(COMMON_LDFLAGS) $(LDFLAGS_$@) $(LDFLAGS_lib)
+ifneq ($(uname_S),Darwin)
+LIB_LDFLAGS       += -Wl,--no-undefined
+endif
 TEST_LDFLAGS       = $(COMMON_LDFLAGS) -lm
 
 _DEFAULT_SANITIZERS := address,leak
@@ -226,6 +238,14 @@ UFTRACE_HDRS := $(filter-out $(srcdir)/version.h,$(wildcard $(srcdir)/*.h $(srcd
 UFTRACE_HDRS += $(srcdir)/libmcount/mcount.h $(wildcard $(srcdir)/arch/$(ARCH)/*.h)
 
 LIBMCOUNT_SRCS := $(filter-out %-nop.c,$(wildcard $(srcdir)/libmcount/*.c))
+ifeq ($(uname_S),Darwin)
+# Only python tracing is supported on macOS for now.  Exclude files for tracing
+# ELF binaries, see libmcount/mcount-darwin.c for the replacement.
+DARWIN_EXCLUDES := dynamic event plthook pmu wrap
+LIBMCOUNT_SRCS  := $(filter-out $(DARWIN_EXCLUDES:%=$(srcdir)/libmcount/%.c),$(LIBMCOUNT_SRCS))
+else
+LIBMCOUNT_SRCS := $(filter-out %-darwin.c,$(LIBMCOUNT_SRCS))
+endif
 LIBMCOUNT_OBJS := $(patsubst $(srcdir)/%.c,$(objdir)/%.op,$(LIBMCOUNT_SRCS))
 LIBMCOUNT_FAST_OBJS := $(patsubst $(objdir)/%.op,$(objdir)/%-fast.op,$(LIBMCOUNT_OBJS))
 LIBMCOUNT_SINGLE_OBJS := $(patsubst $(objdir)/%.op,$(objdir)/%-single.op,$(LIBMCOUNT_OBJS))
@@ -249,7 +269,9 @@ LIBMCOUNT_UTILS_OBJS := $(patsubst $(srcdir)/utils/%.c,$(objdir)/libmcount/%.op,
 LIBMCOUNT_NOP_SRCS := $(srcdir)/libmcount/mcount-nop.c
 LIBMCOUNT_NOP_OBJS := $(patsubst $(srcdir)/%.c,$(objdir)/%.op,$(LIBMCOUNT_NOP_SRCS))
 
+ifneq ($(uname_S),Darwin)
 LIBMCOUNT_ARCH_OBJS := $(objdir)/arch/$(ARCH)/mcount-arch.a
+endif
 
 COMMON_DEPS := $(objdir)/.config $(UFTRACE_HDRS)
 LIBMCOUNT_DEPS := $(COMMON_DEPS) $(srcdir)/libmcount/internal.h
@@ -457,14 +479,14 @@ clean:
 	$(Q)$(RM) $(objdir)/utils/*.oy $(objdir)/python/*.oy
 	$(Q)$(RM) $(objdir)/gmon.out $(srcdir)/scripts/*.pyc $(TARGETS)
 	$(Q)$(RM) $(objdir)/uftrace-*.tar.gz $(objdir)/version.h
-	$(Q)find -name "*\.gcda" -o -name "*\.gcno" | xargs $(RM)
+	$(Q)find . -name "*\.gcda" -o -name "*\.gcno" | xargs $(RM)
 	$(Q)$(RM) coverage.info $(C_STR_OBJS)
 	@$(MAKE) -sC $(srcdir)/arch/$(ARCH) clean
 	@$(MAKE) -sC $(srcdir)/tests ARCH=$(ARCH) clean
 	@$(MAKE) -sC $(docdir) clean
 
 reset-coverage:
-	$(Q)find -name "*\.gcda" | xargs $(RM)
+	$(Q)find . -name "*\.gcda" | xargs $(RM)
 	$(Q)$(RM) coverage.info
 
 ctags:

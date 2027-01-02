@@ -185,6 +185,35 @@ with `-Wl,-z,undefs` because Android runtime does not include
 Note that Android has been tested on AArch64 and x86\_64 so far.
 
 
+BUILD ON MACOS (python only)
+============================
+
+On macOS, uftrace can trace python scripts only.  Tracing native (Mach-O)
+binaries, kernel functions and events are not supported.
+
+It needs the Xcode command line tools (`xcode-select --install`) for compiler
+and python.  The `uftrace tui` command uses ncurses in the macOS SDK so there's no
+need to install it separately.
+
+    $ ./configure
+    $ make
+    $ sudo make install
+
+    $ uftrace live ./script.py
+
+The script should be executable and start with `#!` and a path to python, like
+`#!/usr/bin/env python3`.
+
+The python module works only with the python version it's built for.  If you want
+to trace scripts with a different python, pass it to the `configure` script.
+
+    $ PYTHON=/opt/homebrew/bin/python3 ./configure
+
+Note that child processes created by `fork` are traced, but ones created by
+`spawn` are not.  The latter is the default of the `multiprocessing` module on
+macOS.
+
+
 BUILD WITH ELFUTILS (libelf)
 ============================
 
