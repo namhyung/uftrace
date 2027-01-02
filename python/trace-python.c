@@ -141,6 +141,11 @@ static __attribute__((used)) PyMethodDef uftrace_py_methods[] = {
 	{ NULL, NULL, 0, NULL },
 };
 
+static void *resize_shmem(int fd, void *addr, size_t old_size, size_t new_size)
+{
+	return mremap(addr, old_size, new_size, MREMAP_MAYMOVE);
+}
+
 static void find_cygprof_funcs(const char *filename, unsigned long base_addr)
 {
 	struct uftrace_elf_data elf;
@@ -250,7 +255,7 @@ static uint32_t get_new_sym_addr(const char *name, bool is_libcall)
 			pr_err("failed to resize the shared memory for %s", uftrace_shmem_name);
 
 		/* remap the symbol table, this might result in a new address  */
-		data = mremap(symtab, uftrace_symtab_size, new_symtab_size, MREMAP_MAYMOVE);
+		data = resize_shmem(uftrace_shmem_fd, symtab, uftrace_symtab_size, new_symtab_size);
 		if (data == MAP_FAILED)
 			pr_err("failed to mmap shared memory for %s", uftrace_shmem_name);
 
@@ -375,7 +380,8 @@ static void update_dbg_info(const char *name, uint64_t addr, const char *file, i
 			pr_err("failed to resize the shared memory for %s", uftrace_shmem_dbg_name);
 
 		/* remap the debug info, this might result in a new address  */
-		data = mremap(dbg_info, uftrace_dbginfo_size, new_dbginfo_size, MREMAP_MAYMOVE);
+		data = resize_shmem(uftrace_shmem_dbg_fd, dbg_info, uftrace_dbginfo_size,
+				    new_dbginfo_size);
 		if (data == MAP_FAILED)
 			pr_err("failed to mmap shared memory for %s", uftrace_shmem_dbg_name);
 

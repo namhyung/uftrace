@@ -163,25 +163,37 @@ static int read_exit_status(void *arg)
 	return 0;
 }
 
-static int fill_cmdline(void *arg)
+/* read command line arguments separated by NUL character, returns the length or -1 */
+static int read_self_cmdline(char *buf, size_t size)
 {
-	struct fill_handler_arg *fha = arg;
-	char *buf = fha->buf;
 	FILE *fp;
 	int err;
 	int ret;
-	int i;
-	char *p;
 
 	fp = fopen("/proc/self/cmdline", "r");
 	if (fp == NULL)
 		return -1;
 
-	ret = fread(buf, 1, sizeof(fha->buf), fp);
+	ret = fread(buf, 1, size, fp);
 	err = ferror(fp);
 	fclose(fp);
 
 	if (!ret && err)
+		return -1;
+
+	return ret;
+}
+
+static int fill_cmdline(void *arg)
+{
+	struct fill_handler_arg *fha = arg;
+	char *buf = fha->buf;
+	int ret;
+	int i;
+	char *p;
+
+	ret = read_self_cmdline(buf, sizeof(fha->buf));
+	if (ret < 0)
 		return -1;
 
 	/* cmdline separated by NUL character - convert to space */
@@ -297,6 +309,28 @@ static int read_cpuinfo(void *arg)
 	return 0;
 }
 
+/* total and free memory size in KB */
+static int read_mem_size(long *total, long *free)
+{
+	char buf[PATH_MAX];
+	FILE *fp;
+
+	fp = fopen("/proc/meminfo", "r");
+	if (fp == NULL)
+		return -1;
+
+	while (fgets(buf, sizeof(buf), fp) != NULL) {
+		if (!strncmp(buf, "MemTotal:", 9))
+			sscanf(&buf[10], "%ld", total);
+		else if (!strncmp(buf, "MemFree:", 8))
+			sscanf(&buf[9], "%ld", free);
+		else
+			break;
+	}
+	fclose(fp);
+	return 0;
+}
+
 static int fill_meminfo(void *arg)
 {
 	struct fill_handler_arg *fha = arg;
@@ -306,23 +340,10 @@ static int fill_meminfo(void *arg)
 	long mem_free_small;
 	char *units[] = { "KB", "MB", "GB", "TB" };
 	char *unit;
-	char *buf = fha->buf;
 	size_t i;
-	FILE *fp;
 
-	fp = fopen("/proc/meminfo", "r");
-	if (fp == NULL)
+	if (read_mem_size(&mem_total, &mem_free) < 0)
 		return -1;
-
-	while (fgets(buf, sizeof(fha->buf), fp) != NULL) {
-		if (!strncmp(buf, "MemTotal:", 9))
-			sscanf(&buf[10], "%ld", &mem_total);
-		else if (!strncmp(buf, "MemFree:", 8))
-			sscanf(&buf[9], "%ld", &mem_free);
-		else
-			break;
-	}
-	fclose(fp);
 
 	mem_total_small = (mem_total % 1024) / 103; /* 103 ~= 1024 / 10 */
 	mem_free_small = (mem_free % 1024) / 103;
@@ -587,8 +608,10 @@ static int fill_usageinfo(void *arg)
 		return -1;
 
 	dprintf(fha->fd, "usageinfo:lines=%d\n", NUM_USAGE_INFO);
-	dprintf(fha->fd, "usageinfo:systime=%lu.%06lu\n", r->ru_stime.tv_sec, r->ru_stime.tv_usec);
-	dprintf(fha->fd, "usageinfo:usrtime=%lu.%06lu\n", r->ru_utime.tv_sec, r->ru_utime.tv_usec);
+	dprintf(fha->fd, "usageinfo:systime=%lu.%06lu\n", r->ru_stime.tv_sec,
+		(unsigned long)r->ru_stime.tv_usec);
+	dprintf(fha->fd, "usageinfo:usrtime=%lu.%06lu\n", r->ru_utime.tv_sec,
+		(unsigned long)r->ru_utime.tv_usec);
 	dprintf(fha->fd, "usageinfo:ctxsw=%ld / %ld (voluntary / involuntary)\n", r->ru_nvcsw,
 		r->ru_nivcsw);
 	dprintf(fha->fd, "usageinfo:maxrss=%ld\n", r->ru_maxrss);
@@ -645,20 +668,12 @@ static int read_usageinfo(void *arg)
 static int fill_loadinfo(void *arg)
 {
 	struct fill_handler_arg *fha = arg;
-	FILE *fp = fopen("/proc/loadavg", "r");
-	float loadavg[3];
+	double loadavg[3];
 
-	if (fp == NULL)
+	if (getloadavg(loadavg, 3) != 3)
 		return -1;
-
-	if (fscanf(fp, "%f %f %f", &loadavg[0], &loadavg[1], &loadavg[2]) != 3) {
-		fclose(fp);
-		return -1;
-	}
 
 	dprintf(fha->fd, "loadinfo:%.02f / %.02f / %.02f\n", loadavg[0], loadavg[1], loadavg[2]);
-
-	fclose(fp);
 	return 0;
 }
 

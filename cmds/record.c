@@ -9,7 +9,6 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/personality.h>
@@ -1174,7 +1173,7 @@ static void flush_python_symtab_shmem(const char *dirname, int main_pid)
 	free(shmem_bufs);
 }
 
-static bool check_tid_list(void)
+static void update_tid_list(void)
 {
 	struct tid_list *tl;
 	char buf[128];
@@ -1210,6 +1209,13 @@ static bool check_tid_list(void)
 
 		close(fd);
 	}
+}
+
+static bool check_tid_list(void)
+{
+	struct tid_list *tl;
+
+	update_tid_list();
 
 	list_for_each_entry(tl, &tid_list_head, list) {
 		if (!tl->exited)
@@ -1656,8 +1662,10 @@ static void print_child_time(char *elapsed_time)
 
 static void print_child_usage(struct rusage *ru)
 {
-	pr_out(" system time: %6lu.%06lu000 sec\n", ru->ru_stime.tv_sec, ru->ru_stime.tv_usec);
-	pr_out("   user time: %6lu.%06lu000 sec\n", ru->ru_utime.tv_sec, ru->ru_utime.tv_usec);
+	pr_out(" system time: %6lu.%06lu000 sec\n", ru->ru_stime.tv_sec,
+	       (unsigned long)ru->ru_stime.tv_usec);
+	pr_out("   user time: %6lu.%06lu000 sec\n", ru->ru_utime.tv_sec,
+	       (unsigned long)ru->ru_utime.tv_usec);
 }
 
 #define UFTRACE_MSG "Cannot trace '%s': No such executable file.\n"
@@ -2297,6 +2305,15 @@ static int do_main_loop(int ready[], struct uftrace_opts *opts, int pid)
 			read_record_mmap(wd.pipefd, opts->dirname, opts->bufsize);
 
 		if (pollfd.revents & (POLLERR | POLLHUP))
+			break;
+
+		/*
+		 * POLLHUP is not reported if nobody has opened the pipe.  Stop here
+		 * if the target is gone without loading libmcount.  Note that it's
+		 * the parent when --keep-pid is used.
+		 */
+		if (ret == 0 && list_empty(&tid_list_head) &&
+		    (child_exited || (opts->keep_pid && getppid() != pid)))
 			break;
 	}
 

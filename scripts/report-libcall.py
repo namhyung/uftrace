@@ -5,8 +5,18 @@
 #
 
 import os
+import subprocess
 
 libcall_map = {}
+
+def get_comm(pid):
+    try:
+        with open("/proc/%d/comm" % pid) as proc_comm:
+            return proc_comm.read()[:-1]
+    except FileNotFoundError:
+        # there's no /proc on macOS
+        comm = subprocess.check_output(["ps", "-o", "comm=", "-p", str(pid)])
+        return os.path.basename(comm.decode().strip())
 
 def uftrace_begin(ctx):
     pass
@@ -26,9 +36,7 @@ def uftrace_end():
     sorted_dict = sorted(libcall_map.items(), key=lambda k: k[1], reverse=True)
 
     pid = os.getpid()
-    with open("/proc/%s/comm" % pid) as proc_comm:
-        comm = proc_comm.read()[:-1]
-        print("  # Library Function Call Report for '%s' (pid: %d)\n" % (comm, pid))
+    print("  # Library Function Call Report for '%s' (pid: %d)\n" % (get_comm(pid), pid))
 
     print("  %15s    %-#50s" % ("Call Count", "Library Functions"))
     print("  ================  ================================================")
