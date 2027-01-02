@@ -92,15 +92,12 @@ struct uftrace_python_filter {
 	enum filter_mode mode;
 };
 
-/* track filter state - depth and time filters are handled in libmcount */
-struct uftrace_python_filter_state {
-	enum filter_mode mode;
-	int count_in;
-	int count_out;
-};
+/* global filter mode (read-only after init_filters) */
+static enum filter_mode filter_mode;
 
-/* global filter state - multiprocess will have their own copy */
-static struct uftrace_python_filter_state filter_state;
+/* per-thread filter state - depth and time filters are handled in libmcount */
+static __thread int filter_count_in;
+static __thread int filter_count_out;
 
 /* control tracing of library calls (like python standard library) */
 enum uftrace_python_libcall_mode {
@@ -112,11 +109,8 @@ enum uftrace_python_libcall_mode {
 /* global libcall state */
 static enum uftrace_python_libcall_mode libcall_mode = UFT_PY_LIBCALL_SINGLE;
 
-/*
- * maintain the depth of library calls - multiprocess will have their own copy,
- * but it won't work with multi-threaded cases.
- */
-static int libcall_count;
+/* per-thread call depth to ignore unpaired outer-frame returns */
+static __thread int trace_depth;
 
 /* functions in libmcount.so */
 static void (*cygprof_enter)(unsigned long child, unsigned long parent);
@@ -444,7 +438,7 @@ static void init_filters(void)
 	int i;
 
 	if (filter_str == NULL) {
-		filter_state.mode = FILTER_MODE_NONE;
+		filter_mode = FILTER_MODE_NONE;
 		return;
 	}
 
@@ -455,7 +449,7 @@ static void init_filters(void)
 			ptype = PATT_SIMPLE;
 	}
 
-	filter_state.mode = FILTER_MODE_OUT;
+	filter_mode = FILTER_MODE_OUT;
 	strv_split(&fsv, filter_str, ";");
 	strv_for_each(&fsv, str, i) {
 		struct uftrace_python_filter *filter;
@@ -467,7 +461,7 @@ static void init_filters(void)
 		}
 		else {
 			filter->mode = FILTER_MODE_IN;
-			filter_state.mode = FILTER_MODE_IN;
+			filter_mode = FILTER_MODE_IN;
 		}
 
 		if (strpbrk(str, REGEX_CHARS))
@@ -509,22 +503,22 @@ static bool apply_filters(bool is_entry, struct uftrace_python_symbol *sym)
 			continue;
 
 		if (filter->mode == FILTER_MODE_IN)
-			filter_state.count_in += delta;
+			filter_count_in += delta;
 		else if (filter->mode == FILTER_MODE_OUT)
-			filter_state.count_out += delta;
+			filter_count_out += delta;
 		break;
 	}
 	if (list_no_entry(filter, &filters, list))
 		filter = NULL;
 
-	if (filter_state.count_out > 0)
+	if (filter_count_out > 0)
 		return true;
 
 	if (filter && filter->mode == FILTER_MODE_OUT && !is_entry)
 		return true;
 
-	if (filter_state.mode == FILTER_MODE_IN) {
-		if (filter_state.count_in > 0)
+	if (filter_mode == FILTER_MODE_IN) {
+		if (filter_count_in > 0)
 			return false;
 
 		if (filter && filter->mode == FILTER_MODE_IN && !is_entry)
@@ -549,7 +543,7 @@ static void remove_filters(void)
 	}
 }
 
-static bool can_trace(bool is_entry, struct uftrace_python_symbol *sym)
+static bool can_trace(bool caller_is_libcall, struct uftrace_python_symbol *sym)
 {
 	/* always trace functions in the main module */
 	if ((sym->flag & UFT_PYSYM_F_LIBCALL) == 0)
@@ -560,18 +554,8 @@ static bool can_trace(bool is_entry, struct uftrace_python_symbol *sym)
 	if (libcall_mode == UFT_PY_LIBCALL_NESTED)
 		return true;
 
-	/* allow single-depth libcalls only */
-	if (is_entry) {
-		if (libcall_count++ > 0)
-			return false;
-	}
-	else {
-		if (--libcall_count > 0)
-			return false;
-		if (unlikely(libcall_count < 0))
-			libcall_count = 0;
-	}
-	return true;
+	/* allow single-depth libcalls only (direct child of non-libcall) */
+	return !caller_is_libcall;
 }
 
 static void init_uftrace(void)
@@ -683,6 +667,109 @@ static PyObject *get_frame_globals(PyFrameObject *frame)
 #else
 	return PyObject_GetAttrString((PyObject *)frame, "f_globals");
 #endif
+}
+
+static PyFrameObject *get_frame_back(PyFrameObject *frame)
+{
+#if PY_VERSION_HEX >= 0x03090000
+	return PyFrame_GetBack(frame);
+#else
+	PyObject *back = PyObject_GetAttrString((PyObject *)frame, "f_back");
+
+	if (back == NULL) {
+		PyErr_Clear();
+		return NULL;
+	}
+	if (back == Py_None) {
+		Py_DECREF(back);
+		return NULL;
+	}
+	return (PyFrameObject *)back;
+#endif
+}
+
+static bool is_frame_libcall(PyFrameObject *frame)
+{
+	PyObject *code, *global, *file_obj;
+	bool is_main = false;
+
+	if (frame == NULL)
+		return true;
+
+	code = get_frame_code(frame);
+	if (code == NULL) {
+		PyErr_Clear();
+		return true;
+	}
+
+	global = get_frame_globals(frame);
+	if (global == NULL) {
+		PyErr_Clear();
+	}
+	else {
+		PyObject *mod = PyDict_GetItemString(global, "__name__");
+
+		if (mod && is_string_type(mod)) {
+			char *mod_str = get_c_string(mod);
+
+			if (mod_str == NULL)
+				PyErr_Clear();
+			else if (!strcmp(mod_str, "__main__"))
+				is_main = true;
+		}
+		Py_DECREF(global);
+	}
+
+	if (!is_main && PyObject_HasAttrString(code, "co_filename")) {
+		file_obj = PyObject_GetAttrString(code, "co_filename");
+		if (file_obj) {
+			const char *file_name = get_c_string(file_obj);
+
+			if (file_name == NULL)
+				PyErr_Clear();
+			else if (main_dir && !strncmp(file_name, main_dir, main_dir_len) &&
+				 file_name[main_dir_len] == '/')
+				is_main = true;
+			Py_DECREF(file_obj);
+		}
+		else {
+			PyErr_Clear();
+		}
+	}
+
+	Py_DECREF(code);
+	return !is_main;
+}
+
+static bool is_caller_libcall(PyFrameObject *frame, bool is_pyfunc)
+{
+	PyFrameObject *caller;
+	bool ret;
+
+	if (frame == NULL)
+		return true;
+
+	/* for C calls, frame is already the calling Python frame */
+	if (!is_pyfunc)
+		return is_frame_libcall(frame);
+
+	caller = get_frame_back(frame);
+	if (caller == NULL)
+		return true;
+
+	ret = is_frame_libcall(caller);
+	Py_DECREF(caller);
+	return ret;
+}
+
+static bool can_trace_event(PyFrameObject *frame, struct uftrace_python_symbol *sym, bool is_pyfunc)
+{
+	bool caller_is_libcall = false;
+
+	if ((sym->flag & UFT_PYSYM_F_LIBCALL) && libcall_mode == UFT_PY_LIBCALL_SINGLE)
+		caller_is_libcall = is_caller_libcall(frame, is_pyfunc);
+
+	return can_trace(caller_is_libcall, sym);
 }
 
 static void stop_profile(void)
@@ -950,14 +1037,23 @@ static int uftrace_profile_func(PyObject *obj, PyFrameObject *frame, int what, P
 		return 0;
 	}
 
+	if (is_entry) {
+		trace_depth++;
+	}
+	else {
+		if (trace_depth == 0)
+			return 0;
+		trace_depth--;
+	}
+
 	sym = convert_function_addr(frame, arg, is_pyfunc);
 	if (sym == NULL)
 		return 0;
 
-	if (filter_state.mode != FILTER_MODE_NONE && apply_filters(is_entry, sym))
+	if (filter_mode != FILTER_MODE_NONE && apply_filters(is_entry, sym))
 		return 0;
 
-	if (can_trace(is_entry, sym)) {
+	if (can_trace_event(frame, sym, is_pyfunc)) {
 		if (is_entry)
 			cygprof_enter(sym->addr, 0);
 		else
@@ -1012,6 +1108,7 @@ static PyObject *uftrace_run(PyObject *self, PyObject *args)
 {
 	/* just to suppress compiler warnings */
 	code_tree = code_tree;
+	trace_depth = 0;
 
 	return NULL;
 }
@@ -1119,28 +1216,35 @@ TEST_CASE(python_libcall)
 			.name = "baz",
 			.flag = UFT_PYSYM_F_LIBCALL,
 		},
+		{
+			.name = "cb",
+		},
+		{
+			.name = "qux",
+			.flag = UFT_PYSYM_F_LIBCALL,
+		},
 	};
-	int results_none[] = { 1, 0, 0 };
-	int results_single[] = { 1, 1, 0 };
-	int results_nested[] = { 1, 1, 1 };
+	bool caller_lib[] = { false, false, true, true, false };
+	int results_none[] = { 1, 0, 0, 1, 0 };
+	int results_single[] = { 1, 1, 0, 1, 1 };
+	int results_nested[] = { 1, 1, 1, 1, 1 };
 
 	pr_dbg("checking no libcall\n");
 	libcall_mode = UFT_PY_LIBCALL_NONE;
-	libcall_count = 0;
 	for (unsigned i = 0; i < ARRAY_SIZE(syms); i++)
-		TEST_EQ(can_trace(true, &syms[i]), results_none[i]);
+		TEST_EQ(can_trace(caller_lib[i], &syms[i]), results_none[i]);
 
 	pr_dbg("checking single libcall\n");
 	libcall_mode = UFT_PY_LIBCALL_SINGLE;
-	libcall_count = 0;
 	for (unsigned i = 0; i < ARRAY_SIZE(syms); i++)
-		TEST_EQ(can_trace(true, &syms[i]), results_single[i]);
+		TEST_EQ(can_trace(caller_lib[i], &syms[i]), results_single[i]);
+	/* top-level libcall with no user caller (e.g. thread bootstrap) is skipped */
+	TEST_EQ(can_trace(true, &syms[1]), false);
 
 	pr_dbg("checking nested libcall\n");
 	libcall_mode = UFT_PY_LIBCALL_NESTED;
-	libcall_count = 0;
 	for (unsigned i = 0; i < ARRAY_SIZE(syms); i++)
-		TEST_EQ(can_trace(true, &syms[i]), results_nested[i]);
+		TEST_EQ(can_trace(caller_lib[i], &syms[i]), results_nested[i]);
 
 	return TEST_OK;
 }
