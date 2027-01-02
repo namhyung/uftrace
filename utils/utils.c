@@ -977,9 +977,17 @@ void free_parsed_cmdline(char **argv)
  */
 char *absolute_dirname(const char *path, char *resolved_path)
 {
+	char *dir;
+
 	if (realpath(path, resolved_path) == NULL)
 		return NULL;
-	dirname(resolved_path);
+
+	/*
+	 * dirname() may modify the input or return a separate buffer.
+	 * It's ok to call memmove() even if they are the same.
+	 */
+	dir = dirname(resolved_path);
+	memmove(resolved_path, dir, strlen(dir) + 1);
 
 	return resolved_path;
 }
