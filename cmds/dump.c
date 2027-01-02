@@ -147,12 +147,18 @@ static int pr_task(struct uftrace_opts *opts)
 				goto out;
 			}
 
+			if (smsg.namelen < 0 || smsg.namelen >= PATH_MAX) {
+				pr_red("invalid session name length: %d\n", smsg.namelen);
+				goto out;
+			}
+
 			free(exename);
-			exename = xmalloc(ALIGN(smsg.namelen, 8));
+			exename = xmalloc(ALIGN(smsg.namelen, 8) + 1);
 			if (fread(exename, ALIGN(smsg.namelen, 8), 1, fp) != 1) {
 				pr_red("cannot read executable name: %m\n");
 				goto out;
 			}
+			exename[smsg.namelen] = '\0';
 
 			pr_time(smsg.task.time);
 			pr_out("session of task %d: %.*s (%s)\n", smsg.task.tid, SESSION_ID_LEN,
