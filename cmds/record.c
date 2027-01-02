@@ -1173,7 +1173,7 @@ static void flush_python_symtab_shmem(const char *dirname, int main_pid)
 	free(shmem_bufs);
 }
 
-static bool check_tid_list(void)
+static void update_tid_list(void)
 {
 	struct tid_list *tl;
 	char buf[128];
@@ -1209,6 +1209,13 @@ static bool check_tid_list(void)
 
 		close(fd);
 	}
+}
+
+static bool check_tid_list(void)
+{
+	struct tid_list *tl;
+
+	update_tid_list();
 
 	list_for_each_entry(tl, &tid_list_head, list) {
 		if (!tl->exited)
